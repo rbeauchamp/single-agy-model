@@ -425,7 +425,15 @@ def test_plugin_manifest_schema_and_assets() -> None:
     assert manifest["$schema"] == "https://antigravity.google/schemas/v1/plugin.json"
     assert manifest["name"] == "single-agy-model"
     assert manifest["displayName"] == "Single AGY Model"
-    assert manifest["version"] == "1.0.0"
+    version = manifest["version"]
+    assert isinstance(version, str)
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version), f"Expected SemVer version, got {version!r}"
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    pyproject_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', pyproject_text)
+    assert pyproject_match is not None, "Missing version in pyproject.toml"
+    assert version == pyproject_match.group(1), (
+        f"plugin.json version {version!r} != pyproject.toml version {pyproject_match.group(1)!r}"
+    )
     assert manifest["license"] == "MIT"
     assert manifest["logo"] == "assets/logo.svg"
     assert isinstance(manifest["repository"], str)

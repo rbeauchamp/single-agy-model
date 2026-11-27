@@ -14,9 +14,10 @@ The plugin ships fail-closed lifecycle hooks in [`hooks.json`](hooks.json) backe
 
 ## Quick Setup (1 Step)
 
-Create `~/.config/single-agy-model/config.json` with your desired base model slug and reasoning effort (example locking to `gemini-4-neon-xhigh`):
+List available model slugs with `agy models`, then create `~/.config/single-agy-model/config.json` with your base model slug and reasoning effort (example locking to `gemini-4-neon-xhigh`):
 
 ```sh
+agy models
 mkdir -p ~/.config/single-agy-model
 cat <<'EOF' > ~/.config/single-agy-model/config.json
 {
@@ -85,9 +86,9 @@ Your `~/.config/single-agy-model/config.json` lives outside the plugin directory
 Enabling this plugin intentionally blocks every model invocation that does not match your configured slug:
 
 - **Missing or invalid config blocks everything:** Until `~/.config/single-agy-model/config.json` exists and passes strict validation, every turn fails closed before inference.
-- **Orchestrator models are blocked:** Orchestrator slugs (such as `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, and `gemini-pro-orchestrator-argon`) are terminated before inference unless explicitly configured as your sole model.
+- **Orchestrator models are blocked:** Orchestrator selections (such as `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, and `gemini-pro-orchestrator-argon`) resolve at runtime to separate underlying planner and executor models (for example `gemini-4-neon-high` and `gemini-4-hydrogen-*`), so they cannot satisfy a single-model lock and are terminated before inference.
 - **Non-matching subagents are blocked:** Built-in or custom subagents pinned to `flash`, `flash_lite`, `pro`, or other models—including `/browser` when it delegates to a separate model tier—are terminated before inference. Configure custom subagents to inherit the parent model (`inherit`) and omit `model` (or pass the exact derived slug, not a display name) in `/swarm`.
-- **CLI default model:** Ensure your default model (or `--model` flag) matches your configured slug (for example `agy --model gemini-4-neon-xhigh`) so interactive and print-mode (`agy -p`) turns are not immediately blocked.
+- **CLI & App default model:** Set your saved CLI model via `/model` (or pass `--model <slug>`, e.g., `agy --model gemini-4-neon-xhigh`) and select the matching model in the Antigravity App model picker so default turns match your lock.
 
 ## Trusted Computing Base & Boundaries
 
@@ -97,17 +98,54 @@ This plugin enforces model selection inside local Antigravity CLI, Antigravity A
 - **External CLIs and network tools:** Antigravity lifecycle hooks govern Antigravity's own model invocations and `swarm` calls, not external binaries launched via terminal commands (such as `claude`, `codex`, or direct API `curl` requests). To also prevent the agent from invoking external model CLIs through terminal tools, add a deny permission rule such as `command(claude)` to your Antigravity **Deny** permission list in settings.
 - **Local workstation control:** Anyone (or any local process) with write access to `~/.config/single-agy-model/config.json`, `~/.gemini/config/plugins/`, or `~/.gemini/config/config.json` can change the lock or disable the plugin.
 
-## Development & Verification
+## Development, Maintenance & Releases
 
-Runtime execution requires only Python 3.9+ standard library modules. Development verification uses `ruff`, `mypy`, `basedpyright`, `pytest`, `shellcheck`, and `agy`:
+### Repository layout
+
+| Path | Role |
+| --- | --- |
+| `plugin.json` | Antigravity plugin manifest (`https://antigravity.google/schemas/v1/plugin.json`). |
+| `hooks.json` | Root-level lifecycle hooks (`PreInvocation` and `PreToolUse` on `^swarm$`). |
+| `scripts/model_guard.py` | Zero-dependency Python 3.9+ stdlib guard (`0755`). |
+| `rules/AGENTS.md` | Always-on plugin rule (plain Markdown, no YAML frontmatter). |
+| `assets/logo.svg` | Square high-contrast plugin icon (`viewBox >= 128x128`). |
+| `pyproject.toml` & `Makefile` | Strict `ruff` (`ALL`), `mypy --strict`, `basedpyright` (`strict`), `pytest`, `shellcheck`, and `agy plugin validate --strict`. |
+| `tests/` | Unit/security tests (`test_model_guard.py`), `hooks.json` shell & hygiene contract tests (`test_hooks_contract.py`), and isolated live `agy -p` E2E tests (`test_e2e_agy.py`). |
+| `.github/workflows/ci.yml` | Matrix CI on `ubuntu-24.04` and `macos-latest` across Python `3.9` and `3.12`. |
+
+### Invariants to preserve when enhancing
+
+- **Stdlib-only Python 3.9+ runtime:** `scripts/model_guard.py` must import only Python 3.9 standard-library modules and run cleanly under `/usr/bin/python3 -I`.
+- **Zero hardcoded defaults:** Never embed default model or effort strings in `scripts/model_guard.py`, `hooks.json`, `plugin.json`, or `rules/AGENTS.md` (enforced by `tests/test_hooks_contract.py`).
+- **Native plugin layout:** Keep `hooks.json` at the plugin root using relative `./scripts/model_guard.py` (never `${PLUGIN_ROOT}`), keep the POSIX `sh` `|| printf` fail-closed fallback (non-zero hook exits fail open in Antigravity), and never add a root `AGENTS.md` (it triggers an `agy plugin validate --strict` multi-tool warning).
+- **Security boundaries:** Preserve absolute, NUL-free `HOME` and `XDG_CONFIG_HOME` validation, `O_NONBLOCK` + `fstat` regular-file config reads, bounded chunked stdin reads, `MAX_JSON_NUMBER_CHARS` protection against Python 3.9 quadratic integer parsing, closed duplicate-free JSON schema validation, and `"decision": "allow"` (never `"auto_approve"`).
+
+### Local verification
+
+Create a disposable virtual environment (so system/Homebrew Python stays untouched), install dev tools, and run all static, unit, contract, and isolated E2E checks:
 
 ```sh
-# Static checks, strict typing, unit tests, POSIX sh contract tests, and plugin validation
-make check
+tmpdir=$(mktemp -d)
+python3 -m venv "$tmpdir/venv"
+"$tmpdir/venv/bin/pip" install --upgrade pip
+"$tmpdir/venv/bin/pip" install ruff mypy basedpyright pytest
 
-# Isolated live Antigravity CLI E2E verification (uses temporary workspace + XDG_CONFIG_HOME; never modifies ~/.config or ~/.gemini)
-make test-e2e
+# Static checks, strict typing, unit & POSIX sh contract tests, and agy plugin validate --strict
+PATH="$tmpdir/venv/bin:$PATH" make check
+
+# Isolated live agy -p E2E suite (uses temporary workspace + XDG_CONFIG_HOME; never modifies ~/.config or ~/.gemini)
+PATH="$tmpdir/venv/bin:$PATH" make test-e2e
+
+rm -rf "$tmpdir"
+make clean
 ```
+
+### Versioning & releasing
+
+1. Bump `"version"` in **both** `plugin.json` and `pyproject.toml` following Semantic Versioning (`fix` → patch, `feat` → minor, breaking change → major); `tests/test_hooks_contract.py` verifies they stay in sync.
+2. Run `make check` and `make test-e2e` cleanly, then commit with Conventional Commits (`type(scope): summary`) and push to `main`.
+3. Confirm GitHub Actions CI passes across all matrix legs on `main`.
+4. Create a signed tag (`git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`), publish a GitHub Release (`gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."`), and verify remote strict validation (`agy plugin validate --strict https://github.com/rbeauchamp/single-agy-model`).
 
 ## License
 
