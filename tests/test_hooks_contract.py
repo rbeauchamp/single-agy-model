@@ -1,0 +1,470 @@
+# Copyright (c) 2026 Richard Beauchamp
+"""Contract tests executing exact hooks.json commands and checking plugin hygiene."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import cast
+from xml.etree import ElementTree as ET
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_JSON_PATH = REPO_ROOT / "plugin.json"
+HOOKS_JSON_PATH = REPO_ROOT / "hooks.json"
+GUARD_SCRIPT_PATH = REPO_ROOT / "scripts" / "model_guard.py"
+LOGO_SVG_PATH = REPO_ROOT / "assets" / "logo.svg"
+RULES_AGENTS_PATH = REPO_ROOT / "rules" / "AGENTS.md"
+
+ALLOWED_PLUGIN_JSON_KEYS = frozenset(
+    {
+        "$schema",
+        "name",
+        "displayName",
+        "description",
+        "version",
+        "disabled",
+        "logo",
+        "suggestedPrompts",
+        "skills",
+        "author",
+        "homepage",
+        "repository",
+        "license",
+        "keywords",
+        "extensions",
+    }
+)
+
+PY39_STDLIB_MODULES = frozenset(
+    {
+        "__future__",
+        "collections",
+        "dataclasses",
+        "json",
+        "os",
+        "pathlib",
+        "re",
+        "stat",
+        "sys",
+        "typing",
+    }
+)
+
+FORBIDDEN_RUNTIME_DEFAULTS = (
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-3.8-flash",
+    "claude-opus",
+    "claude-sonnet",
+    "gpt-oss",
+    "xhigh",
+)
+
+
+def _as_str_dict(value: object) -> dict[str, object]:
+    """Assert that value is a JSON object dict and narrow its key/value types."""
+    assert isinstance(value, dict)
+    raw = cast("dict[object, object]", value)
+    result: dict[str, object] = {}
+    for key, val in raw.items():
+        assert isinstance(key, str)
+        result[key] = val
+    return result
+
+
+def _as_obj_list(value: object) -> list[object]:
+    """Assert that value is a list and narrow its element type to object."""
+    assert isinstance(value, list)
+    return cast("list[object]", value)
+
+
+def _load_json_dict(path: Path) -> dict[str, object]:
+    """Read a UTF-8 JSON file and assert its top-level value is a dict."""
+    raw: object = json.loads(path.read_text(encoding="utf-8"))
+    return _as_str_dict(raw)
+
+
+def _extract_hook_commands() -> tuple[str, str, str]:
+    """Extract (pre_invocation_cmd, pre_tool_use_matcher, pre_tool_use_cmd) from hooks.json."""
+    hooks = _load_json_dict(HOOKS_JSON_PATH)
+    assert list(hooks.keys()) == ["single-agy-model-guard"]
+    group = _as_str_dict(hooks["single-agy-model-guard"])
+    assert group.get("enabled") is True
+
+    pre_inv_list = _as_obj_list(group["PreInvocation"])
+    assert len(pre_inv_list) == 1
+    pre_inv_entry = _as_str_dict(pre_inv_list[0])
+    assert pre_inv_entry.get("type") == "command"
+    pre_inv_cmd = pre_inv_entry["command"]
+    assert isinstance(pre_inv_cmd, str)
+
+    pre_tool_groups = _as_obj_list(group["PreToolUse"])
+    assert len(pre_tool_groups) == 1
+    pre_tool_group = _as_str_dict(pre_tool_groups[0])
+    matcher = pre_tool_group["matcher"]
+    assert isinstance(matcher, str)
+    tool_hooks = _as_obj_list(pre_tool_group["hooks"])
+    assert len(tool_hooks) == 1
+    tool_hook = _as_str_dict(tool_hooks[0])
+    assert tool_hook.get("type") == "command"
+    pre_tool_cmd = tool_hook["command"]
+    assert isinstance(pre_tool_cmd, str)
+
+    return pre_inv_cmd, matcher, pre_tool_cmd
+
+
+def _run_sh(
+    command: str,
+    stdin_bytes: bytes,
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Execute a hook command through POSIX /bin/sh -c."""
+    return subprocess.run(
+        ["/bin/sh", "-c", command],
+        input=stdin_bytes,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+
+
+def _env_with_xdg(xdg_dir: Path) -> dict[str, str]:
+    """Build a subprocess environment with XDG_CONFIG_HOME pointing to xdg_dir."""
+    env = dict(os.environ)
+    env["XDG_CONFIG_HOME"] = str(xdg_dir)
+    return env
+
+
+def test_hooks_json_structure_and_matcher() -> None:
+    """Verify hooks.json uses relative paths, no ${PLUGIN_ROOT}, and exact ^swarm$ matcher."""
+    pre_inv_cmd, matcher, pre_tool_cmd = _extract_hook_commands()
+
+    for cmd in (pre_inv_cmd, pre_tool_cmd):
+        assert "./scripts/model_guard.py" in cmd
+        assert "${PLUGIN_ROOT}" not in cmd
+        assert "/Users/" not in cmd
+        assert "|| printf" in cmd
+
+    assert "pre-invocation" in pre_inv_cmd
+    assert "pre-tool-use-swarm" in pre_tool_cmd
+
+    assert matcher == "^swarm$"
+    assert re.search(matcher, "swarm") is not None
+    assert re.search(matcher, "swarm_wait") is None
+    assert re.search(matcher, "my_swarm") is None
+    assert re.search(matcher, "swarm2") is None
+
+
+def test_hooks_pre_invocation_command_live_sh(tmp_path: Path) -> None:
+    """Exact hooks.json PreInvocation command enforces SSOT config live over POSIX /bin/sh."""
+    pre_inv_cmd, _, _ = _extract_hook_commands()
+    env = _env_with_xdg(tmp_path)
+
+    # Missing config fails closed with exit 0 and actionable path
+    missing_res = _run_sh(
+        pre_inv_cmd,
+        b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert missing_res.returncode == 0
+    missing_json = _as_str_dict(json.loads(missing_res.stdout.decode("utf-8")))
+    assert missing_json.get("terminationBehavior") == "terminate"
+
+    # Write valid config
+    cfg_dir = tmp_path / "single-agy-model"
+    cfg_dir.mkdir(parents=True)
+    cfg_path = cfg_dir / "config.json"
+    cfg_path.write_text('{"model": "gemini-4-neon", "effort": "xhigh"}\n', encoding="utf-8")
+
+    allowed = _run_sh(
+        pre_inv_cmd,
+        b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert allowed.returncode == 0
+    assert json.loads(allowed.stdout.decode("utf-8")) == {}
+
+    blocked = _run_sh(
+        pre_inv_cmd,
+        b'{"hookEventName":"PreInvocation","modelName":"claude-opus-5-5-low"}',
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert blocked.returncode == 0
+    parsed = _as_str_dict(json.loads(blocked.stdout.decode("utf-8")))
+    assert parsed.get("terminationBehavior") == "terminate"
+
+    # Live edit flips allow/block immediately
+    cfg_path.write_text('{"model": "gemini-4-neon", "effort": "high"}\n', encoding="utf-8")
+    now_blocked = _run_sh(
+        pre_inv_cmd,
+        b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert now_blocked.returncode == 0
+    assert (
+        _as_str_dict(json.loads(now_blocked.stdout.decode("utf-8"))).get("terminationBehavior")
+        == "terminate"
+    )
+
+    now_allowed = _run_sh(
+        pre_inv_cmd,
+        b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-high"}',
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert now_allowed.returncode == 0
+    assert json.loads(now_allowed.stdout.decode("utf-8")) == {}
+
+    non_utf8 = _run_sh(pre_inv_cmd, b"\xff\xfe\x00", cwd=REPO_ROOT, env=env)
+    assert non_utf8.returncode == 0
+    parsed_bad = _as_str_dict(json.loads(non_utf8.stdout.decode("utf-8")))
+    assert parsed_bad.get("terminationBehavior") == "terminate"
+
+
+def test_hooks_pre_tool_use_command_live_sh(tmp_path: Path) -> None:
+    """Exact hooks.json PreToolUse command enforces SSOT config for swarm calls."""
+    _, _, pre_tool_cmd = _extract_hook_commands()
+    env = _env_with_xdg(tmp_path)
+
+    # Missing config denies even omitted model
+    missing = _run_sh(
+        pre_tool_cmd,
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"action":"add"}}}',
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert missing.returncode == 0
+    assert _as_str_dict(json.loads(missing.stdout.decode("utf-8"))).get("decision") == "deny"
+
+    cfg_dir = tmp_path / "single-agy-model"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.json").write_text(
+        '{"model": "gemini-4-neon", "effort": "xhigh"}\n',
+        encoding="utf-8",
+    )
+
+    allowed_payloads = (
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"action":"add"}}}',
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"model":""}}}',
+        (
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"swarm","args":{"model":"gemini-4-neon-xhigh"}}}'
+        ),
+    )
+    for payload in allowed_payloads:
+        res = _run_sh(pre_tool_cmd, payload, cwd=REPO_ROOT, env=env)
+        assert res.returncode == 0
+        assert json.loads(res.stdout.decode("utf-8")) == {"decision": "allow"}
+
+    denied_payloads = (
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"model":"   "}}}',
+        (
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"swarm","args":{"model":"Gemini 4 Neon (XHigh)"}}}'
+        ),
+        (
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"swarm","args":{"model":"gemini-4-neon-high"}}}'
+        ),
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm_wait","args":{"since":0}}}',
+        b"\xff\xfe",
+    )
+    for bad_payload in denied_payloads:
+        res = _run_sh(pre_tool_cmd, bad_payload, cwd=REPO_ROOT, env=env)
+        assert res.returncode == 0
+        parsed = _as_str_dict(json.loads(res.stdout.decode("utf-8")))
+        assert parsed.get("decision") == "deny"
+
+
+def test_hooks_shell_fail_closed_when_script_missing(tmp_path: Path) -> None:
+    """If the guard script is missing or fails to start, || printf fails closed with exit 0."""
+    pre_inv_cmd, _, pre_tool_cmd = _extract_hook_commands()
+
+    pre_inv = _run_sh(
+        pre_inv_cmd,
+        b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
+        cwd=tmp_path,
+    )
+    assert pre_inv.returncode == 0
+    inv_json = _as_str_dict(json.loads(pre_inv.stdout.decode("utf-8")))
+    assert inv_json.get("terminationBehavior") == "terminate"
+
+    pre_tool = _run_sh(
+        pre_tool_cmd,
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"action":"add"}}}',
+        cwd=tmp_path,
+    )
+    assert pre_tool.returncode == 0
+    tool_json = _as_str_dict(json.loads(pre_tool.stdout.decode("utf-8")))
+    assert tool_json.get("decision") == "deny"
+
+
+def test_hooks_shell_fail_closed_when_python_unavailable(tmp_path: Path) -> None:
+    """Even with no python3 binary and empty PATH, builtin printf emits fail-closed JSON."""
+    pre_inv_cmd, _, pre_tool_cmd = _extract_hook_commands()
+    broken_inv = pre_inv_cmd.replace("/usr/bin/python3", "/nonexistent/python3").replace(
+        "/opt/homebrew/bin/python3", "/nonexistent/python3"
+    )
+    broken_tool = pre_tool_cmd.replace("/usr/bin/python3", "/nonexistent/python3").replace(
+        "/opt/homebrew/bin/python3", "/nonexistent/python3"
+    )
+
+    res_inv = _run_sh(
+        broken_inv,
+        b'{"modelName":"gemini-4-neon-xhigh"}',
+        cwd=tmp_path,
+        env={"PATH": ""},
+    )
+    assert res_inv.returncode == 0
+    inv_json = _as_str_dict(json.loads(res_inv.stdout.decode("utf-8")))
+    assert inv_json.get("terminationBehavior") == "terminate"
+
+    res_tool = _run_sh(
+        broken_tool,
+        b'{"toolCall":{"name":"swarm","args":{}}}',
+        cwd=tmp_path,
+        env={"PATH": ""},
+    )
+    assert res_tool.returncode == 0
+    tool_json = _as_str_dict(json.loads(res_tool.stdout.decode("utf-8")))
+    assert tool_json.get("decision") == "deny"
+
+
+def test_guard_runs_under_current_and_system_python_isolated(tmp_path: Path) -> None:
+    """Guard executes with -I under current Python and /usr/bin/python3 when available."""
+    cfg_dir = tmp_path / "single-agy-model"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.json").write_text(
+        '{"model": "gemini-4-neon", "effort": "xhigh"}\n',
+        encoding="utf-8",
+    )
+    env = _env_with_xdg(tmp_path)
+
+    interpreters: list[str] = [sys.executable]
+    system_python = Path("/usr/bin/python3")
+    if system_python.is_file() and os.access(system_python, os.X_OK):
+        interpreters.append(str(system_python))
+
+    for interp in interpreters:
+        res_allow = subprocess.run(
+            [interp, "-I", str(GUARD_SCRIPT_PATH), "pre-invocation"],
+            input=b'{"modelName":"gemini-4-neon-xhigh"}',
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        assert res_allow.returncode == 0, res_allow.stderr.decode("utf-8", errors="replace")
+        assert json.loads(res_allow.stdout.decode("utf-8")) == {}
+
+        res_block = subprocess.run(
+            [interp, "-I", str(GUARD_SCRIPT_PATH), "pre-invocation"],
+            input=b'{"modelName":"gemini-4-neon-high"}',
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        assert res_block.returncode == 0
+        parsed = _as_str_dict(json.loads(res_block.stdout.decode("utf-8")))
+        assert parsed.get("terminationBehavior") == "terminate"
+
+
+def test_plugin_manifest_schema_and_assets() -> None:
+    """Verify plugin.json, assets/logo.svg, and rules/AGENTS.md meet Antigravity plugin spec."""
+    manifest = _load_json_dict(PLUGIN_JSON_PATH)
+    unknown_keys = set(manifest.keys()) - ALLOWED_PLUGIN_JSON_KEYS
+    assert unknown_keys == set(), f"Unknown plugin.json keys: {unknown_keys}"
+
+    assert manifest["$schema"] == "https://antigravity.google/schemas/v1/plugin.json"
+    assert manifest["name"] == "single-agy-model"
+    assert manifest["displayName"] == "Single AGY Model"
+    assert manifest["version"] == "1.0.0"
+    assert manifest["license"] == "MIT"
+    assert manifest["logo"] == "assets/logo.svg"
+    assert isinstance(manifest["repository"], str)
+    assert manifest["repository"].startswith("https://")
+    assert isinstance(manifest["homepage"], str)
+    assert manifest["homepage"].startswith("https://")
+
+    prompts = _as_obj_list(manifest["suggestedPrompts"])
+    assert len(prompts) == 3
+    for prompt in prompts:
+        assert isinstance(prompt, str)
+        assert prompt.strip() != ""
+
+    assert LOGO_SVG_PATH.is_file()
+    svg_root = ET.fromstring(LOGO_SVG_PATH.read_text(encoding="utf-8"))  # noqa: S314 — static repo SVG
+    assert svg_root.tag.endswith("svg")
+    view_box = svg_root.attrib.get("viewBox", "")
+    parts = [float(part) for part in view_box.split()]
+    assert len(parts) == 4
+    assert parts[2] == parts[3]
+    assert parts[2] >= 128.0
+
+    assert not (REPO_ROOT / "AGENTS.md").exists()
+    assert RULES_AGENTS_PATH.is_file()
+    rules_text = RULES_AGENTS_PATH.read_text(encoding="utf-8")
+    assert not rules_text.startswith("---")
+    assert "single-agy-model/config.json" in rules_text
+
+
+def test_guard_script_executable_and_stdlib_only() -> None:
+    """Verify scripts/model_guard.py is 0755 executable and imports only Python 3.9 stdlib."""
+    mode = stat.S_IMODE(GUARD_SCRIPT_PATH.stat().st_mode)
+    assert mode & stat.S_IXUSR
+    assert mode & stat.S_IXGRP
+    assert mode & stat.S_IXOTH
+
+    source = GUARD_SCRIPT_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(GUARD_SCRIPT_PATH))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported.add(node.module.split(".")[0])
+
+    assert imported <= PY39_STDLIB_MODULES, f"Unexpected imports: {imported - PY39_STDLIB_MODULES}"
+
+
+def test_zero_hardcoded_model_defaults_in_runtime_files() -> None:
+    """Runtime guard, hooks.json, plugin.json, and rules/AGENTS.md hardcode no model/effort."""
+    for path in (GUARD_SCRIPT_PATH, HOOKS_JSON_PATH, PLUGIN_JSON_PATH, RULES_AGENTS_PATH):
+        lowered = path.read_text(encoding="utf-8").lower()
+        for forbidden in FORBIDDEN_RUNTIME_DEFAULTS:
+            assert forbidden not in lowered, f"Hardcoded default '{forbidden}' found in {path}"
+
+
+def test_no_hardcoded_local_paths_in_repo() -> None:
+    """No tracked plugin or documentation file contains local workstation paths."""
+    files_to_scan = [
+        PLUGIN_JSON_PATH,
+        HOOKS_JSON_PATH,
+        GUARD_SCRIPT_PATH,
+        LOGO_SVG_PATH,
+        RULES_AGENTS_PATH,
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "Makefile",
+        REPO_ROOT / "pyproject.toml",
+        REPO_ROOT / ".github" / "workflows" / "ci.yml",
+    ]
+    for path in files_to_scan:
+        content = path.read_text(encoding="utf-8")
+        assert "/Users/" not in content, f"Local path leaked in {path}"
+        assert "/home/dev" not in content, f"Local path leaked in {path}"

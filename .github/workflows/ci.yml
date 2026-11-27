@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: check (${{ matrix.os }} / py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+        python-version: ["3.9", "3.12"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install development tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install ruff mypy basedpyright pytest
+
+      - name: Ensure shellcheck is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            if [[ "${RUNNER_OS:-}" == "Linux" ]]; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends shellcheck
+            elif [[ "${RUNNER_OS:-}" == "macOS" ]]; then
+              brew install shellcheck
+            fi
+          fi
+          shellcheck --version
+
+      - name: Run linters, strict type checks, tests, and hook contract checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          ruff check .
+          ruff format --check .
+          mypy
+          basedpyright
+          pytest -m "not e2e" -v
+          python -c '
+          import json, subprocess
+          hooks = json.load(open("hooks.json", encoding="utf-8"))["single-agy-model-guard"]
+          cmds = [h["command"] for h in hooks["PreInvocation"]] + [
+              h["command"] for g in hooks["PreToolUse"] for h in g["hooks"]
+          ]
+          for cmd in cmds:
+              subprocess.run(["shellcheck", "-s", "sh", "-"], input=cmd, text=True, check=True)
+          '
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          printf '{"modelName":"gemini-4-neon-xhigh"}' | XDG_CONFIG_HOME="$tmpdir" python -I ./scripts/model_guard.py pre-invocation | grep -q '"terminationBehavior":"terminate"'
+          mkdir -p "$tmpdir/single-agy-model"
+          printf '{"model":"gemini-4-neon","effort":"xhigh"}\n' > "$tmpdir/single-agy-model/config.json"
+          printf '{"modelName":"gemini-4-neon-xhigh"}' | XDG_CONFIG_HOME="$tmpdir" python -I ./scripts/model_guard.py pre-invocation | grep -qx '{}'
+          printf '{"modelName":"gemini-4-neon-high"}' | XDG_CONFIG_HOME="$tmpdir" python -I ./scripts/model_guard.py pre-invocation | grep -q '"terminationBehavior":"terminate"'

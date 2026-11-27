@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Single AGY Model">
+  <defs>
+    <linearGradient id="bg" x1="26" y1="26" x2="230" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="36" y1="36" x2="220" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="26" y="26" width="204" height="204" rx="44" fill="url(#bg)" stroke="url(#accent)" stroke-width="10"/>
+  <path d="M128 54L190 78V128C190 166 163 194 128 206C93 194 66 166 66 128V78L128 54Z" fill="#0F172A" stroke="url(#accent)" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M106 122V106C106 93.85 115.85 84 128 84C140.15 84 150 93.85 150 106V122" fill="none" stroke="#38BDF8" stroke-width="9" stroke-linecap="round"/>
+  <rect x="92" y="120" width="72" height="56" rx="14" fill="#22D3EE"/>
+  <path d="M122 140L128 135V161M122 161H134" fill="none" stroke="#0B1220" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

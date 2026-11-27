@@ -1,0 +1,61 @@
+[project]
+name = "single-agy-model"
+version = "1.0.0"
+description = "Antigravity plugin enforcing a single locally configured model and effort across sessions and swarms."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+  "basedpyright",
+  "mypy",
+  "pytest",
+  "ruff",
+]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  "COM812", # Conflicts with ruff format
+  "D203",   # Mutually exclusive with D211 (no-blank-line-before-class)
+  "D213",   # Mutually exclusive with D212 (multi-line-summary-first-line)
+  "ISC001", # Conflicts with ruff format
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = [
+  "PLR2004", # Magic values in assertions and test fixtures
+  "S101",    # pytest assertions
+  "S603",    # Subprocess execution of local test commands
+]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+disallow_any_explicit = true
+warn_unreachable = true
+strict_equality = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+show_error_codes = true
+mypy_path = "scripts"
+files = ["scripts", "tests"]
+
+[tool.basedpyright]
+typeCheckingMode = "strict"
+pythonVersion = "3.9"
+extraPaths = ["scripts"]
+include = ["scripts", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["scripts"]
+markers = [
+  "e2e: isolated live agy end-to-end tests (opt-in via AGY_E2E=1)",
+]

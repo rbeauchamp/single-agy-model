@@ -1,0 +1,250 @@
+# Copyright (c) 2026 Richard Beauchamp
+"""Isolated live Antigravity CLI (agy) E2E tests for single-agy-model.
+
+Opt-in via ``AGY_E2E=1``. Stages ONLY the distributable plugin payload inside a
+temporary workspace ``<tmp>/workspace/.agents/plugins/single-agy-model/`` and
+points ``XDG_CONFIG_HOME`` to ``<tmp>/xdg`` so neither ``~/.config`` nor
+``~/.gemini`` is ever touched.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DISTRIBUTABLE_FILES = ("plugin.json", "hooks.json", "README.md", "LICENSE")
+DISTRIBUTABLE_DIRS = ("assets", "rules", "scripts")
+
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.skipif(
+        os.environ.get("AGY_E2E") != "1",
+        reason="Set AGY_E2E=1 to run live isolated agy E2E tests.",
+    ),
+]
+
+
+@dataclass(frozen=True)
+class IsolatedEnv:
+    """Temporary workspace and XDG_CONFIG_HOME root for isolated E2E tests."""
+
+    workspace: Path
+    xdg_home: Path
+
+    @property
+    def config_path(self) -> Path:
+        """Return the resolved SSOT config path inside the temp XDG_CONFIG_HOME."""
+        return self.xdg_home / "single-agy-model" / "config.json"
+
+
+def _resolve_agy_binary() -> str:
+    """Resolve the absolute path to the ``agy`` CLI binary."""
+    agy_path = shutil.which("agy")
+    assert agy_path is not None, "agy binary must be on PATH to run E2E tests."
+    return agy_path
+
+
+def _as_str_dict(value: object) -> dict[str, object]:
+    """Assert that value is a JSON object dict and narrow its key/value types."""
+    assert isinstance(value, dict)
+    raw = cast("dict[object, object]", value)
+    result: dict[str, object] = {}
+    for key, val in raw.items():
+        assert isinstance(key, str)
+        result[key] = val
+    return result
+
+
+def _try_as_str_dict(value: object) -> dict[str, object] | None:
+    """Narrow value to a string-keyed dict when it is a dict, otherwise return None."""
+    if not isinstance(value, dict):
+        return None
+    raw = cast("dict[object, object]", value)
+    result: dict[str, object] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str):
+            return None
+        result[key] = val
+    return result
+
+
+def _stage_plugin(workspace: Path) -> Path:
+    """Copy only distributable plugin files into <workspace>/.agents/plugins/single-agy-model."""
+    target = workspace / ".agents" / "plugins" / "single-agy-model"
+    target.mkdir(parents=True, exist_ok=True)
+    for filename in DISTRIBUTABLE_FILES:
+        shutil.copy2(REPO_ROOT / filename, target / filename)
+    for dirname in DISTRIBUTABLE_DIRS:
+        shutil.copytree(REPO_ROOT / dirname, target / dirname)
+    return target
+
+
+def _write_ssot_config(env: IsolatedEnv, content: str) -> None:
+    """Write or overwrite the temporary SSOT config.json."""
+    env.config_path.parent.mkdir(parents=True, exist_ok=True)
+    env.config_path.write_text(content, encoding="utf-8")
+
+
+def _parse_agy_json(stdout: str) -> dict[str, object]:
+    """Parse JSON output emitted by ``agy -p --output-format json``."""
+    parsed: object = json.loads(stdout)
+    return _as_str_dict(parsed)
+
+
+def _extract_total_tokens(data: dict[str, object]) -> int:
+    """Extract total token count across possible agy JSON usage shapes."""
+    usage = _try_as_str_dict(data.get("usage"))
+    if usage is not None:
+        for key in ("total_tokens", "totalTokens"):
+            val = usage.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+    for key in ("total_tokens", "totalTokens"):
+        val = data.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return 0
+
+
+def _run_agy_prompt(
+    iso_env: IsolatedEnv,
+    model: str,
+    prompt: str = "Reply with exactly OK",
+) -> subprocess.CompletedProcess[str]:
+    """Run ``agy -p`` in an isolated temporary workspace with isolated XDG_CONFIG_HOME."""
+    env = dict(os.environ)
+    env["XDG_CONFIG_HOME"] = str(iso_env.xdg_home)
+    return subprocess.run(
+        [
+            _resolve_agy_binary(),
+            "-p",
+            prompt,
+            "--model",
+            model,
+            "--output-format",
+            "json",
+            "--print-timeout",
+            "60s",
+        ],
+        cwd=iso_env.workspace,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=90,
+    )
+
+
+def _assert_blocked_turn(res: subprocess.CompletedProcess[str], model: str) -> str:
+    """Assert that agy terminated the turn before inference with zero tokens."""
+    assert res.returncode != 0, (
+        f"Model {model} unexpectedly succeeded! stdout={res.stdout} stderr={res.stderr}"
+    )
+    data = _parse_agy_json(res.stdout)
+    assert data.get("status") == "ERROR"
+    assert _extract_total_tokens(data) == 0
+    error_text = data.get("error")
+    assert isinstance(error_text, str)
+    assert "Blocked by single-agy-model:" in error_text
+    return error_text
+
+
+def _assert_allowed_turn(res: subprocess.CompletedProcess[str], model: str) -> None:
+    """Assert that agy completed the turn with SUCCESS and non-zero tokens."""
+    assert res.returncode == 0, (
+        f"Model {model} unexpectedly failed! stdout={res.stdout} stderr={res.stderr}"
+    )
+    data = _parse_agy_json(res.stdout)
+    assert data.get("status") == "SUCCESS"
+    assert _extract_total_tokens(data) > 0
+
+
+@pytest.fixture
+def isolated_env() -> Iterator[IsolatedEnv]:
+    """Create and tear down an isolated workspace and XDG_CONFIG_HOME per test."""
+    with tempfile.TemporaryDirectory(prefix="single-agy-model-e2e-") as tmpdir:
+        root = Path(tmpdir)
+        workspace = root / "workspace"
+        xdg_home = root / "xdg"
+        workspace.mkdir()
+        xdg_home.mkdir()
+        _stage_plugin(workspace)
+        yield IsolatedEnv(workspace=workspace, xdg_home=xdg_home)
+
+
+def test_agy_plugin_validate_strict() -> None:
+    """Run agy plugin validate --strict and assert 0 errors and 0 warnings."""
+    res = subprocess.run(
+        [_resolve_agy_binary(), "plugin", "validate", "--strict", "--json", str(REPO_ROOT)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    report = _as_str_dict(json.loads(res.stdout))
+    findings = report.get("findings")
+    assert findings == [], f"Unexpected findings: {findings}"
+
+
+def test_e2e_missing_config_fails_closed(isolated_env: IsolatedEnv) -> None:
+    """Missing SSOT config blocks execution before inference with actionable path and snippet."""
+    res = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
+    err = _assert_blocked_turn(res, "gemini-4-neon-xhigh")
+    assert str(isolated_env.config_path) in err
+    assert '"model": "<model-slug>"' in err
+
+
+def test_e2e_malformed_config_fails_closed(isolated_env: IsolatedEnv) -> None:
+    """Malformed SSOT config fails closed before inference with zero tokens."""
+    _write_ssot_config(isolated_env, '{"model": "gemini-4-neon-xhigh", "effort": "xhigh"}\n')
+    res = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
+    err = _assert_blocked_turn(res, "gemini-4-neon-xhigh")
+    assert "already ends with '-xhigh'" in err
+
+
+def test_e2e_enforces_configured_model_and_live_ssot_update(isolated_env: IsolatedEnv) -> None:
+    """Verify blocking, happy path, and live SSOT config flip with zero plugin reinstall."""
+    _write_ssot_config(isolated_env, '{"model": "gemini-4-neon", "effort": "xhigh"}\n')
+
+    # Gate check first on a non-xhigh Gemini model, then test all disallowed families/efforts
+    disallowed_models = (
+        "gemini-4-neon-high",
+        "gemini-4-neon-low",
+        "gemini-4-carbon-high",
+        "gemini-3.8-flash-high",
+        "gemini-pro-orchestrator-neon",
+        "claude-opus-5-5-low",
+        "claude-sonnet-5-5-low",
+        "gpt-oss-120b-medium",
+    )
+    for model in disallowed_models:
+        res = _run_agy_prompt(isolated_env, model)
+        _assert_blocked_turn(res, model)
+
+    # Happy path for configured gemini-4-neon-xhigh
+    ok_xhigh = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
+    _assert_allowed_turn(ok_xhigh, "gemini-4-neon-xhigh")
+
+    # Live SSOT config update (no reinstall, no restart): flip effort to "high"
+    _write_ssot_config(isolated_env, '{"model": "gemini-4-neon", "effort": "high"}\n')
+
+    # Previously allowed xhigh is now blocked before inference (0 tokens)
+    blocked_xhigh = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
+    _assert_blocked_turn(blocked_xhigh, "gemini-4-neon-xhigh")
+
+    # Previously blocked high is now allowed
+    ok_high = _run_agy_prompt(isolated_env, "gemini-4-neon-high")
+    _assert_allowed_turn(ok_high, "gemini-4-neon-high")

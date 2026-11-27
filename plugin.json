@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "single-agy-model",
+  "displayName": "Single AGY Model",
+  "version": "1.0.0",
+  "description": "Strictly enforces one locally configured Antigravity model and reasoning effort across sessions and swarms, failing closed before inference on any other model.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Verify that the Single AGY Model guard is active and inspect my current model lock",
+    "Explain how to update ~/.config/single-agy-model/config.json to switch the locked model or effort",
+    "Explain which subagents, commands, and workflows are blocked under single-model enforcement"
+  ],
+  "author": {
+    "name": "Richard Beauchamp",
+    "url": "https://github.com/rbeauchamp"
+  },
+  "homepage": "https://github.com/rbeauchamp/single-agy-model",
+  "repository": "https://github.com/rbeauchamp/single-agy-model",
+  "license": "MIT",
+  "keywords": [
+    "model-policy",
+    "guardrail",
+    "hooks",
+    "fail-closed",
+    "single-model"
+  ]
+}
