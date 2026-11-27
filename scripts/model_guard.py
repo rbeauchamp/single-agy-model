@@ -54,6 +54,7 @@ CMD_PRE_TOOL_USE_SWARM: Final = "pre-tool-use-swarm"
 
 MAX_CONFIG_BYTES: Final[int] = 64 * 1024
 MAX_STDIN_BYTES: Final[int] = 16 * 1024 * 1024
+MAX_JSON_NUMBER_CHARS: Final[int] = 4300
 READ_CHUNK_BYTES: Final[int] = 8192
 MAX_DISPLAY_VALUE_CHARS: Final[int] = 120
 EXPECTED_CLI_ARGC: Final[int] = 2
@@ -117,6 +118,10 @@ class ConfigError(ValueError):
     """Raised when the local SSOT config file is missing, unreadable, or invalid."""
 
 
+class _StrictJsonError(ValueError):
+    """Internal error raised for strict JSON policy violations (duplicates, constants, big nums)."""
+
+
 def _format_value_for_message(value: object) -> str:
     """Render an untrusted value safely as bounded ASCII for user-facing error text."""
     if isinstance(value, str):
@@ -162,7 +167,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]
     for key, value in pairs:
         if key in result:
             msg = f"Duplicate JSON key {_format_value_for_message(key)} is not permitted."
-            raise ValueError(msg)
+            raise _StrictJsonError(msg)
         result[key] = value
     return result
 
@@ -170,7 +175,23 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]
 def _reject_json_constant(token: str) -> NoReturn:
     """Reject non-standard JSON constants (NaN, Infinity, -Infinity)."""
     msg = f"Non-standard JSON constant {_format_value_for_message(token)} is not permitted."
-    raise ValueError(msg)
+    raise _StrictJsonError(msg)
+
+
+def _parse_bounded_int(token: str) -> int:
+    """Parse a JSON integer while bounding digit count against CVE-2020-10735 DoS on Python 3.9."""
+    if len(token.lstrip("-")) > MAX_JSON_NUMBER_CHARS:
+        msg = f"JSON integer exceeded the {MAX_JSON_NUMBER_CHARS}-digit limit."
+        raise _StrictJsonError(msg)
+    return int(token)
+
+
+def _parse_bounded_float(token: str) -> float:
+    """Parse a JSON float while bounding literal length against pathological inputs."""
+    if len(token) > MAX_JSON_NUMBER_CHARS:
+        msg = f"JSON number exceeded the {MAX_JSON_NUMBER_CHARS}-character limit."
+        raise _StrictJsonError(msg)
+    return float(token)
 
 
 def _narrow_str_dict(value: object) -> dict[str, object] | None:
@@ -210,13 +231,12 @@ def _parse_strict_json_object(
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_json_constant,
+            parse_int=_parse_bounded_int,
+            parse_float=_parse_bounded_float,
         )
-    except ValueError as exc:
-        if str(exc).startswith(("Duplicate JSON key ", "Non-standard JSON constant ")):
-            raise
-        msg = f"{label} is not valid JSON."
-        raise ValueError(msg) from exc
-    except RecursionError as exc:
+    except _StrictJsonError:
+        raise
+    except (ValueError, RecursionError) as exc:
         msg = f"{label} is not valid JSON."
         raise ValueError(msg) from exc
 
@@ -225,6 +245,19 @@ def _parse_strict_json_object(
         msg = f"{label} must be a JSON object."
         raise ValueError(msg)
     return narrowed
+
+
+def _validate_absolute_home(candidate: Path, source: str) -> Path:
+    """Verify a resolved home directory is non-empty, NUL-free, and absolute."""
+    raw = os.fspath(candidate)
+    if raw == "" or "\x00" in raw or not candidate.is_absolute():
+        msg = (
+            f"Invalid {source} directory ({_format_value_for_message(raw)}): "
+            "must be a non-empty absolute path to locate "
+            f"~/.config/{CONFIG_DIR_NAME}/{CONFIG_FILE_NAME}."
+        )
+        raise ConfigError(msg)
+    return candidate
 
 
 def resolve_config_path(
@@ -240,16 +273,27 @@ def resolve_config_path(
             return xdg_path / CONFIG_DIR_NAME / CONFIG_FILE_NAME
 
     if home_dir is not None:
-        base_home = home_dir
+        base_home = _validate_absolute_home(home_dir, "home_dir")
+    elif "HOME" in effective_env:
+        raw_home = effective_env["HOME"]
+        if raw_home == "" or "\x00" in raw_home:
+            msg = (
+                f"Invalid HOME environment variable ({_format_value_for_message(raw_home)}): "
+                "must be a non-empty absolute path to locate "
+                f"~/.config/{CONFIG_DIR_NAME}/{CONFIG_FILE_NAME}."
+            )
+            raise ConfigError(msg)
+        base_home = _validate_absolute_home(Path(raw_home), "HOME")
     else:
         try:
-            base_home = Path.home()
+            detected_home = Path.home()
         except RuntimeError as exc:
             msg = (
                 "Cannot determine user home directory to locate "
                 f"~/.config/{CONFIG_DIR_NAME}/{CONFIG_FILE_NAME}."
             )
             raise ConfigError(msg) from exc
+        base_home = _validate_absolute_home(detected_home, "home")
 
     return base_home / ".config" / CONFIG_DIR_NAME / CONFIG_FILE_NAME
 
@@ -453,9 +497,16 @@ def read_stdin_payload(
     *,
     max_bytes: int = MAX_STDIN_BYTES,
 ) -> dict[str, object]:
-    """Read a bounded byte payload from ``stream`` and parse it as a JSON object."""
-    raw_bytes = stream.read(max_bytes + 1)
-    return parse_json_payload(raw_bytes, max_bytes=max_bytes)
+    """Read a bounded byte payload from ``stream`` across short reads and parse as a JSON object."""
+    chunks: list[bytes] = []
+    total = 0
+    while total <= max_bytes:
+        chunk = stream.read(min(READ_CHUNK_BYTES, max_bytes + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return parse_json_payload(b"".join(chunks), max_bytes=max_bytes)
 
 
 def _validate_hook_event(data: dict[str, object], expected_event: str) -> str | None:
@@ -649,6 +700,9 @@ def run_hook(
     try:
         payload = read_stdin_payload(stdin_stream, max_bytes=max_stdin_bytes)
         config = load_config(config_path=config_path, env=env)
+        if mode == CMD_PRE_INVOCATION:
+            return evaluate_pre_invocation(payload, config.allowed_slug)
+        return evaluate_pre_tool_use_swarm(payload, config.allowed_slug)
     except (PayloadError, ConfigError) as exc:
         if mode == CMD_PRE_INVOCATION:
             return _block_pre_invocation(str(exc))
@@ -657,10 +711,6 @@ def run_hook(
         if mode == CMD_PRE_INVOCATION:
             return _block_pre_invocation("Unexpected error while evaluating hook guard.")
         return _deny_swarm("Unexpected error while evaluating hook guard.")
-
-    if mode == CMD_PRE_INVOCATION:
-        return evaluate_pre_invocation(payload, config.allowed_slug)
-    return evaluate_pre_tool_use_swarm(payload, config.allowed_slug)
 
 
 def main(

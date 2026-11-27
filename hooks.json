@@ -4,7 +4,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "if [ -x /usr/bin/python3 ]; then p=/usr/bin/python3; elif command -v python3 >/dev/null 2>&1; then p=python3; elif [ -x /opt/homebrew/bin/python3 ]; then p=/opt/homebrew/bin/python3; else p=python3; fi; \"$p\" -I ./scripts/model_guard.py pre-invocation || printf '%s\\n' '{\"injectSteps\":[{\"errorMessage\":{\"userMessage\":\"Blocked by single-agy-model: guard script failed to execute; failing closed.\"}}],\"terminationBehavior\":\"terminate\"}'",
+        "command": "if [ -x /usr/bin/python3 ]; then p=/usr/bin/python3; else p=python3; fi; \"$p\" -I ./scripts/model_guard.py pre-invocation || printf '%s\\n' '{\"injectSteps\":[{\"errorMessage\":{\"userMessage\":\"Blocked by single-agy-model: guard script failed to execute; failing closed.\"}}],\"terminationBehavior\":\"terminate\"}'",
         "timeout": 10
       }
     ],
@@ -14,7 +14,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -x /usr/bin/python3 ]; then p=/usr/bin/python3; elif command -v python3 >/dev/null 2>&1; then p=python3; elif [ -x /opt/homebrew/bin/python3 ]; then p=/opt/homebrew/bin/python3; else p=python3; fi; \"$p\" -I ./scripts/model_guard.py pre-tool-use-swarm || printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"Blocked by single-agy-model: guard script failed to execute; failing closed.\"}'",
+            "command": "if [ -x /usr/bin/python3 ]; then p=/usr/bin/python3; else p=python3; fi; \"$p\" -I ./scripts/model_guard.py pre-tool-use-swarm || printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"Blocked by single-agy-model: guard script failed to execute; failing closed.\"}'",
             "timeout": 10
           }
         ]

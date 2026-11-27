@@ -7,13 +7,12 @@ import io
 import json
 import os
 import sys
-from typing import TYPE_CHECKING, cast
+import time
+from pathlib import Path
+from typing import cast
 
 import model_guard as guard
 import pytest
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 class _FailingBinaryStream(io.BytesIO):
@@ -24,6 +23,17 @@ class _FailingBinaryStream(io.BytesIO):
         del size
         msg = "simulated broken stdin"
         raise OSError(msg)
+
+
+class _ShortReadStream(io.BytesIO):
+    """Binary stream returning at most 16 bytes per read() call to simulate pipe short reads."""
+
+    _MAX_CHUNK = 16
+
+    def read(self, size: int | None = -1) -> bytes:
+        """Return at most 16 bytes per invocation."""
+        limit = self._MAX_CHUNK if size is None or size < 0 else min(size, self._MAX_CHUNK)
+        return super().read(limit)
 
 
 def _as_str_dict(value: object) -> dict[str, object]:
@@ -130,6 +140,36 @@ def test_resolve_config_path_defaults_to_home_dot_config(tmp_path: Path) -> None
     fake_home = tmp_path / "home"
     resolved = guard.resolve_config_path(env={}, home_dir=fake_home)
     assert resolved == fake_home / ".config" / "single-agy-model" / "config.json"
+
+
+def test_resolve_config_path_uses_absolute_env_home(tmp_path: Path) -> None:
+    """Absolute HOME in custom env is respected without falling through to os.environ."""
+    abs_home = tmp_path / "custom-home"
+    resolved = guard.resolve_config_path(env={"HOME": str(abs_home)})
+    assert resolved == abs_home / ".config" / "single-agy-model" / "config.json"
+
+
+@pytest.mark.parametrize(
+    "bad_home",
+    [
+        "",
+        ".",
+        "relative/home",
+        "./home",
+        "../home",
+        "/abs/with/\x00/nul",
+    ],
+)
+def test_resolve_config_path_rejects_empty_relative_or_nul_home(bad_home: str) -> None:
+    """Empty, relative, or NUL-containing HOME fails closed instead of reading CWD."""
+    with pytest.raises(guard.ConfigError, match="Invalid HOME"):
+        guard.resolve_config_path(env={"HOME": bad_home})
+
+
+def test_resolve_config_path_rejects_relative_home_dir() -> None:
+    """Relative explicit home_dir fails closed."""
+    with pytest.raises(guard.ConfigError, match="Invalid home_dir"):
+        guard.resolve_config_path(env={}, home_dir=Path("relative/home"))
 
 
 # --- SSOT Config Parsing & File-Handling Tests ---
@@ -634,6 +674,43 @@ def test_run_hook_fails_closed_on_oversized_stdin(tmp_path: Path) -> None:
     )
     reason = _assert_swarm_denied(pre_tool)
     assert "64-byte limit" in reason
+
+
+def test_run_hook_handles_short_read_stdin_chunks(tmp_path: Path) -> None:
+    """Valid stdin split across many 16-byte short reads is assembled completely."""
+    cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
+    payload = json.dumps(
+        {
+            "hookEventName": "PreInvocation",
+            "modelName": "gemini-4-neon-xhigh",
+            "conversationId": "conv-short-read-test",
+            "lastUserInput": "x" * 200,
+        }
+    ).encode("utf-8")
+
+    resp = guard.run_hook("pre-invocation", _ShortReadStream(payload), config_path=cfg_path)
+    assert resp == {}
+
+
+def test_run_hook_rejects_huge_json_integer_and_float_fast(tmp_path: Path) -> None:
+    """Huge JSON integer/float literals fail closed immediately without quadratic int DoS."""
+    cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
+
+    huge_int = b'{"modelName":"gemini-4-neon-xhigh","n":' + (b"9" * 10_000) + b"}"
+    t0 = time.monotonic()
+    resp_int = guard.run_hook("pre-invocation", io.BytesIO(huge_int), config_path=cfg_path)
+    elapsed_int = time.monotonic() - t0
+    msg_int = _assert_pre_invocation_blocked(resp_int)
+    assert "digit limit" in msg_int
+    assert elapsed_int < 1.0
+
+    huge_float = b'{"modelName":"gemini-4-neon-xhigh","x":1.' + (b"9" * 10_000) + b"}"
+    t1 = time.monotonic()
+    resp_float = guard.run_hook("pre-invocation", io.BytesIO(huge_float), config_path=cfg_path)
+    elapsed_float = time.monotonic() - t1
+    msg_float = _assert_pre_invocation_blocked(resp_float)
+    assert "character limit" in msg_float
+    assert elapsed_float < 1.0
 
 
 def test_run_hook_fails_closed_on_stream_os_error(tmp_path: Path) -> None:

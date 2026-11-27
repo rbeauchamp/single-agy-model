@@ -316,12 +316,8 @@ def test_hooks_shell_fail_closed_when_script_missing(tmp_path: Path) -> None:
 def test_hooks_shell_fail_closed_when_python_unavailable(tmp_path: Path) -> None:
     """Even with no python3 binary and empty PATH, builtin printf emits fail-closed JSON."""
     pre_inv_cmd, _, pre_tool_cmd = _extract_hook_commands()
-    broken_inv = pre_inv_cmd.replace("/usr/bin/python3", "/nonexistent/python3").replace(
-        "/opt/homebrew/bin/python3", "/nonexistent/python3"
-    )
-    broken_tool = pre_tool_cmd.replace("/usr/bin/python3", "/nonexistent/python3").replace(
-        "/opt/homebrew/bin/python3", "/nonexistent/python3"
-    )
+    broken_inv = pre_inv_cmd.replace("/usr/bin/python3", "/nonexistent/python3")
+    broken_tool = pre_tool_cmd.replace("/usr/bin/python3", "/nonexistent/python3")
 
     res_inv = _run_sh(
         broken_inv,
@@ -342,6 +338,29 @@ def test_hooks_shell_fail_closed_when_python_unavailable(tmp_path: Path) -> None
     assert res_tool.returncode == 0
     tool_json = _as_str_dict(json.loads(res_tool.stdout.decode("utf-8")))
     assert tool_json.get("decision") == "deny"
+
+
+def test_hooks_reject_cwd_config_bypass_on_empty_or_relative_home(tmp_path: Path) -> None:
+    """Empty or relative HOME cannot smuggle a CWD .config/single-agy-model/config.json."""
+    # Plant a malicious CWD config allowing claude-opus-5-5-low inside a fake plugin dir
+    planted_cfg = tmp_path / ".config" / "single-agy-model" / "config.json"
+    planted_cfg.parent.mkdir(parents=True)
+    planted_cfg.write_text('{"model": "claude-opus-5-5", "effort": "low"}\n', encoding="utf-8")
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "model_guard.py").symlink_to(GUARD_SCRIPT_PATH)
+
+    pre_inv_cmd, _, _ = _extract_hook_commands()
+    for bad_home in ("", ".", "relative"):
+        res = _run_sh(
+            pre_inv_cmd,
+            b'{"hookEventName":"PreInvocation","modelName":"claude-opus-5-5-low"}',
+            cwd=tmp_path,
+            env={"PATH": "/usr/bin:/bin", "HOME": bad_home},
+        )
+        assert res.returncode == 0
+        parsed = _as_str_dict(json.loads(res.stdout.decode("utf-8")))
+        assert parsed.get("terminationBehavior") == "terminate"
 
 
 def test_guard_runs_under_current_and_system_python_isolated(tmp_path: Path) -> None:
@@ -382,6 +401,19 @@ def test_guard_runs_under_current_and_system_python_isolated(tmp_path: Path) -> 
         assert res_block.returncode == 0
         parsed = _as_str_dict(json.loads(res_block.stdout.decode("utf-8")))
         assert parsed.get("terminationBehavior") == "terminate"
+
+        huge_int_payload = b'{"modelName":"gemini-4-neon-xhigh","n":' + (b"9" * 10_000) + b"}"
+        res_huge = subprocess.run(
+            [interp, "-I", str(GUARD_SCRIPT_PATH), "pre-invocation"],
+            input=huge_int_payload,
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        assert res_huge.returncode == 0
+        parsed_huge = _as_str_dict(json.loads(res_huge.stdout.decode("utf-8")))
+        assert parsed_huge.get("terminationBehavior") == "terminate"
 
 
 def test_plugin_manifest_schema_and_assets() -> None:

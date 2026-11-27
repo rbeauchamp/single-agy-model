@@ -43,7 +43,11 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install ruff mypy basedpyright pytest
+          if [[ "${{ matrix.python-version }}" == "3.12" ]]; then
+            python -m pip install ruff mypy basedpyright pytest
+          else
+            python -m pip install pytest
+          fi
 
       - name: Ensure shellcheck is available
         shell: bash
@@ -63,10 +67,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ruff check .
-          ruff format --check .
-          mypy
-          basedpyright
+          if [[ "${{ matrix.python-version }}" == "3.12" ]]; then
+            ruff check .
+            ruff format --check .
+            mypy
+            basedpyright
+          fi
           pytest -m "not e2e" -v
           python -c '
           import json, subprocess
