@@ -1,28 +1,41 @@
 # Single AGY Model
 
-An Antigravity plugin that strictly enforces **one locally configured model and reasoning effort** across Antigravity CLI (`agy`), Antigravity App, and IDE sessions. Model and effort selection lives in a single local SSOT config file (`~/.config/single-agy-model/config.json`), so switching your locked model takes effect immediately on the next turn without releasing, reinstalling, or restarting anything.
+An Antigravity plugin that strictly enforces **one locally configured model and reasoning effort** across Antigravity CLI (`agy`), Antigravity App, and IDE sessions. Installation takes **1 command** with zero manual config creation: on first run, the plugin automatically creates `~/.config/single-agy-model/config.json` from its bundled initial seed (`{"model": "gemini-4-neon", "effort": "xhigh"}`), and any later edit to that single local SSOT file takes effect immediately on the next turn without releasing, reinstalling, or restarting anything.
+
+## Quick Install (1 Step)
+
+```sh
+agy plugin install https://github.com/rbeauchamp/single-agy-model
+```
+
+That's it. On the first session start or turn, the plugin atomically creates `~/.config/single-agy-model/config.json` (mode `0600`) seeded with:
+
+```json
+{"model": "gemini-4-neon", "effort": "xhigh"}
+```
+
+Once created, `~/.config/single-agy-model/config.json` is never overwritten by the plugin and survives plugin updates and uninstalls.
 
 ## How It Works
 
-The plugin ships fail-closed lifecycle hooks in [`hooks.json`](hooks.json) backed by a zero-dependency Python 3.9+ standard-library guard at [`scripts/model_guard.py`](scripts/model_guard.py), plus an always-on agent rule at [`rules/AGENTS.md`](rules/AGENTS.md):
+The plugin ships fail-closed lifecycle hooks in [`hooks.json`](hooks.json) backed by a zero-dependency Python 3.9+ standard-library guard at [`scripts/model_guard.py`](scripts/model_guard.py), a single bundled seed file at [`scripts/default_config.json`](scripts/default_config.json), and an always-on agent rule at [`rules/AGENTS.md`](rules/AGENTS.md):
 
-- **Single local SSOT config:** Resolved per the XDG Base Directory Specification (`${XDG_CONFIG_HOME}/single-agy-model/config.json` when `XDG_CONFIG_HOME` is a non-empty absolute path, otherwise `~/.config/single-agy-model/config.json`). Shared identically by Antigravity App and `agy` CLI and preserved across plugin reinstalls and upgrades.
-- **Zero hardcoded defaults:** No default model or effort is compiled into runtime code. If the config file is missing, unreadable, non-regular (such as a directory or FIFO), oversized (`>64 KiB`), or violates the closed JSON schema, both hooks fail closed before inference with an actionable setup message showing the resolved path and required JSON format.
-- **`PreInvocation` hook:** Reads the config fresh on every turn, derives the allowed model slug (`<model>-<effort>` when `effort` is a string, or `<model>` when `effort` is `null`), and requires an exact byte-for-byte match `modelName == allowed_slug`. Every other model, effort level, orchestrator model, subagent tier, or malformed input terminates execution **before inference** (`total_tokens == 0`, non-zero CLI exit code) by returning exit code `0` with `{"injectSteps":[{"errorMessage":{"userMessage":"..."}}],"terminationBehavior":"terminate"}`.
-- **`PreToolUse` hook (matcher `^swarm$`):** Loads and validates the local config first, verifies `toolCall.name == "swarm"`, and allows (`{"decision":"allow"}`) only when `toolCall.args.model` is omitted/`null`, `""` (inherits the coordinator's model), or strictly equal to the derived `allowed_slug`. Display names, whitespace-only strings, non-strings, wrong casing, unexpected tools, and all other models are denied with `{"decision":"deny","reason":"..."}`.
+- **Single local SSOT config with transparent first-run bootstrap:** Resolved per the XDG Base Directory Specification (`${XDG_CONFIG_HOME}/single-agy-model/config.json` when `XDG_CONFIG_HOME` is a non-empty absolute path, otherwise `~/.config/single-agy-model/config.json`). Shared identically by Antigravity App and `agy` CLI. When absent (checked via `os.lstat` without following symlinks), the guard validates `scripts/default_config.json` through the exact same strict config parser, creates the parent directory (`0700`, refusing to bootstrap into a symlinked `single-agy-model` directory), writes a unique sibling temporary file (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0600`), and publishes it atomically without overwriting via `os.link`.
+- **`SessionStart` hook:** Bootstraps and validates `~/.config/single-agy-model/config.json` immediately when a new session opens, emitting `{}` (exit `0`, zero injected clutter) on success or an `errorMessage` step if bootstrap or validation fails.
+- **`PreInvocation` hook:** Runs the same auto-bootstrap-then-load path (covering resumed conversations or sessions where `SessionStart` did not fire), derives the allowed model slug (`<model>-<effort>` when `effort` is a string, or `<model>` when `effort` is `null`), and requires an exact byte-for-byte match `modelName == allowed_slug`. Every other model, effort level, orchestrator model, subagent tier, or malformed input terminates execution **before inference** (`total_tokens == 0`, non-zero CLI exit code) by returning exit code `0` with `{"injectSteps":[{"errorMessage":{"userMessage":"..."}}],"terminationBehavior":"terminate"}`.
+- **`PreToolUse` hook (matcher `^swarm$`):** Runs the same auto-bootstrap-then-load path first, verifies `toolCall.name == "swarm"`, and allows (`{"decision":"allow"}`) only when `toolCall.args.model` is omitted/`null`, `""` (inherits the coordinator's model), or strictly equal to the derived `allowed_slug`. Display names, whitespace-only strings, non-strings, wrong casing, unexpected tools, and all other models are denied with `{"decision":"deny","reason":"..."}`.
 - **Fail-closed shell wrapper:** Each hook prefers `/usr/bin/python3 -I` (compatible with minimal macOS Dock `PATH`) with fallback to `python3 -I`, wrapped with `|| printf '%s\n' '<fail-closed JSON>'` so interpreter crashes or missing binaries still fail closed with exit code `0`.
 
-## Quick Setup (1 Step)
+## Switching Your Locked Model (Live SSOT)
 
-List available model slugs with `agy models`, then create `~/.config/single-agy-model/config.json` with your base model slug and reasoning effort (example locking to `gemini-4-neon-xhigh`):
+Edit `~/.config/single-agy-model/config.json` at any time (list available model slugs with `agy models`). Changes take effect immediately on the very next turn across both Antigravity App and `agy` CLI—no plugin release, reinstall, or restart required:
 
 ```sh
 agy models
-mkdir -p ~/.config/single-agy-model
 cat <<'EOF' > ~/.config/single-agy-model/config.json
 {
   "model": "gemini-4-neon",
-  "effort": "xhigh"
+  "effort": "high"
 }
 EOF
 ```
@@ -31,8 +44,7 @@ Schema rules:
 
 - `model` (required): lowercase slug matching `^[a-z0-9][a-z0-9._-]*$` (for example `"gemini-4-neon"`).
 - `effort` (required): lowercase slug matching `^[a-z0-9][a-z0-9_-]*$` (for example `"xhigh"` or `"high"`), **or** `null` for fixed-effort models without an effort suffix.
-- Double-effort typos (such as `"model": "gemini-4-neon-xhigh"` paired with `"effort": "xhigh"`), unknown extra keys, and duplicate JSON keys are rejected fail-closed.
-- **Live updates:** Edit `~/.config/single-agy-model/config.json` at any time (for example changing `"effort"` from `"xhigh"` to `"high"`, or updating `"model"` when a new model launches). The updated lock takes effect immediately on the very next turn across both Antigravity App and `agy` CLI—no plugin release, reinstall, or restart required.
+- Double-effort typos (such as `"model": "gemini-4-neon-xhigh"` paired with `"effort": "xhigh"`), unknown extra keys, and duplicate JSON keys are rejected fail-closed without overwriting your file.
 
 ## Installation & Management
 
@@ -81,11 +93,12 @@ agy plugin uninstall single-agy-model
 
 Your `~/.config/single-agy-model/config.json` lives outside the plugin directory and is preserved across uninstalls and updates. If you installed manually by copying into `~/.gemini/config/plugins/single-agy-model/`, remove the old directory before copying a newer version so obsolete files do not linger. You can also toggle or uninstall the plugin in the Antigravity App under **Customizations > Installed**.
 
-## Strict Consequences
+## Strict Consequences & Auto-Bootstrap Tradeoff
 
 Enabling this plugin intentionally blocks every model invocation that does not match your configured slug:
 
-- **Missing or invalid config blocks everything:** Until `~/.config/single-agy-model/config.json` exists and passes strict validation, every turn fails closed before inference.
+- **Deleting `config.json` re-seeds the initial default:** If you delete `~/.config/single-agy-model/config.json`, the next hook invocation automatically recreates it from `scripts/default_config.json` (`{"model": "gemini-4-neon", "effort": "xhigh"}`). To temporarily pause enforcement without uninstalling, run `agy plugin disable single-agy-model` instead of deleting the config file.
+- **Invalid, broken, or unwritable configs still fail closed without overwriting:** An existing malformed JSON file, broken symlink, symlinked `single-agy-model` directory (when `config.json` is absent), non-regular file (directory or FIFO), oversized file (`>64 KiB`), invalid `HOME`, or read-only config directory is **never overwritten** and terminates every turn before inference.
 - **Orchestrator models are blocked:** Orchestrator selections (such as `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, and `gemini-pro-orchestrator-argon`) resolve at runtime to separate underlying planner and executor models (for example `gemini-4-neon-high` and `gemini-4-hydrogen-*`), so they cannot satisfy a single-model lock and are terminated before inference.
 - **Non-matching subagents are blocked:** Built-in or custom subagents pinned to `flash`, `flash_lite`, `pro`, or other models—including `/browser` when it delegates to a separate model tier—are terminated before inference. Configure custom subagents to inherit the parent model (`inherit`) and omit `model` (or pass the exact derived slug, not a display name) in `/swarm`.
 - **CLI & App default model:** Set your saved CLI model via `/model` (or pass `--model <slug>`, e.g., `agy --model gemini-4-neon-xhigh`) and select the matching model in the Antigravity App model picker so default turns match your lock.
@@ -105,8 +118,9 @@ This plugin enforces model selection inside local Antigravity CLI, Antigravity A
 | Path | Role |
 | --- | --- |
 | `plugin.json` | Antigravity plugin manifest (`https://antigravity.google/schemas/v1/plugin.json`). |
-| `hooks.json` | Root-level lifecycle hooks (`PreInvocation` and `PreToolUse` on `^swarm$`). |
+| `hooks.json` | Root-level lifecycle hooks (`SessionStart`, `PreInvocation`, and `PreToolUse` on `^swarm$`). |
 | `scripts/model_guard.py` | Zero-dependency Python 3.9+ stdlib guard (`0755`). |
+| `scripts/default_config.json` | Single bundled initial seed (`{"model": "gemini-4-neon", "effort": "xhigh"}`) strictly validated on first-run bootstrap. |
 | `rules/AGENTS.md` | Always-on plugin rule (plain Markdown, no YAML frontmatter). |
 | `assets/logo.svg` | Square high-contrast plugin icon (`viewBox >= 128x128`). |
 | `pyproject.toml` & `Makefile` | Strict `ruff` (`ALL`), `mypy --strict`, `basedpyright` (`strict`), `pytest`, `shellcheck`, and `agy plugin validate --strict`. |
@@ -116,9 +130,9 @@ This plugin enforces model selection inside local Antigravity CLI, Antigravity A
 ### Invariants to preserve when enhancing
 
 - **Stdlib-only Python 3.9+ runtime:** `scripts/model_guard.py` must import only Python 3.9 standard-library modules and run cleanly under `/usr/bin/python3 -I`.
-- **Zero hardcoded defaults:** Never embed default model or effort strings in `scripts/model_guard.py`, `hooks.json`, `plugin.json`, or `rules/AGENTS.md` (enforced by `tests/test_hooks_contract.py`).
+- **Single repo seed, zero hardcoded runtime defaults:** Keep the initial seed exclusively in `scripts/default_config.json` (validated through the strict config parser) and never embed default model or effort strings in `scripts/model_guard.py`, `hooks.json`, `plugin.json`, or `rules/AGENTS.md` (enforced by `tests/test_hooks_contract.py`).
 - **Native plugin layout:** Keep `hooks.json` at the plugin root using relative `./scripts/model_guard.py` (never `${PLUGIN_ROOT}`), keep the POSIX `sh` `|| printf` fail-closed fallback (non-zero hook exits fail open in Antigravity), and never add a root `AGENTS.md` (it triggers an `agy plugin validate --strict` multi-tool warning).
-- **Security boundaries:** Preserve absolute, NUL-free `HOME` and `XDG_CONFIG_HOME` validation, `O_NONBLOCK` + `fstat` regular-file config reads, bounded chunked stdin reads, `MAX_JSON_NUMBER_CHARS` protection against Python 3.9 quadratic integer parsing, closed duplicate-free JSON schema validation, and `"decision": "allow"` (never `"auto_approve"`).
+- **Security boundaries:** Preserve absolute, NUL-free `HOME` and `XDG_CONFIG_HOME` validation, `os.lstat` non-overwriting checks, `O_DIRECTORY | O_NOFOLLOW` + `O_CREAT | O_EXCL` (`0o600`) + `os.link` atomic bootstrap, `O_NONBLOCK` + `fstat` regular-file config reads, bounded chunked stdin reads, `MAX_JSON_NUMBER_CHARS` protection against Python 3.9 quadratic integer parsing, closed duplicate-free JSON schema validation, and `"decision": "allow"` (never `"auto_approve"`).
 
 ### Local verification
 

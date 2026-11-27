@@ -14,10 +14,13 @@ from pathlib import Path
 from typing import cast
 from xml.etree import ElementTree as ET
 
+import model_guard as guard
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_JSON_PATH = REPO_ROOT / "plugin.json"
 HOOKS_JSON_PATH = REPO_ROOT / "hooks.json"
 GUARD_SCRIPT_PATH = REPO_ROOT / "scripts" / "model_guard.py"
+DEFAULT_CONFIG_PATH = REPO_ROOT / "scripts" / "default_config.json"
 LOGO_SVG_PATH = REPO_ROOT / "assets" / "logo.svg"
 RULES_AGENTS_PATH = REPO_ROOT / "rules" / "AGENTS.md"
 
@@ -45,11 +48,14 @@ PY39_STDLIB_MODULES = frozenset(
     {
         "__future__",
         "collections",
+        "contextlib",
         "dataclasses",
+        "errno",
         "json",
         "os",
         "pathlib",
         "re",
+        "secrets",
         "stat",
         "sys",
         "typing",
@@ -90,12 +96,19 @@ def _load_json_dict(path: Path) -> dict[str, object]:
     return _as_str_dict(raw)
 
 
-def _extract_hook_commands() -> tuple[str, str, str]:
-    """Extract (pre_invocation_cmd, pre_tool_use_matcher, pre_tool_use_cmd) from hooks.json."""
+def _extract_hook_commands() -> tuple[str, str, str, str]:
+    """Extract (session_start_cmd, pre_inv_cmd, matcher, pre_tool_cmd) from hooks.json."""
     hooks = _load_json_dict(HOOKS_JSON_PATH)
     assert list(hooks.keys()) == ["single-agy-model-guard"]
     group = _as_str_dict(hooks["single-agy-model-guard"])
     assert group.get("enabled") is True
+
+    session_list = _as_obj_list(group["SessionStart"])
+    assert len(session_list) == 1
+    session_entry = _as_str_dict(session_list[0])
+    assert session_entry.get("type") == "command"
+    session_cmd = session_entry["command"]
+    assert isinstance(session_cmd, str)
 
     pre_inv_list = _as_obj_list(group["PreInvocation"])
     assert len(pre_inv_list) == 1
@@ -116,7 +129,7 @@ def _extract_hook_commands() -> tuple[str, str, str]:
     pre_tool_cmd = tool_hook["command"]
     assert isinstance(pre_tool_cmd, str)
 
-    return pre_inv_cmd, matcher, pre_tool_cmd
+    return session_cmd, pre_inv_cmd, matcher, pre_tool_cmd
 
 
 def _run_sh(
@@ -147,14 +160,15 @@ def _env_with_xdg(xdg_dir: Path) -> dict[str, str]:
 
 def test_hooks_json_structure_and_matcher() -> None:
     """Verify hooks.json uses relative paths, no ${PLUGIN_ROOT}, and exact ^swarm$ matcher."""
-    pre_inv_cmd, matcher, pre_tool_cmd = _extract_hook_commands()
+    session_cmd, pre_inv_cmd, matcher, pre_tool_cmd = _extract_hook_commands()
 
-    for cmd in (pre_inv_cmd, pre_tool_cmd):
+    for cmd in (session_cmd, pre_inv_cmd, pre_tool_cmd):
         assert "./scripts/model_guard.py" in cmd
         assert "${PLUGIN_ROOT}" not in cmd
         assert "/Users/" not in cmd
         assert "|| printf" in cmd
 
+    assert "session-start" in session_cmd
     assert "pre-invocation" in pre_inv_cmd
     assert "pre-tool-use-swarm" in pre_tool_cmd
 
@@ -165,28 +179,54 @@ def test_hooks_json_structure_and_matcher() -> None:
     assert re.search(matcher, "swarm2") is None
 
 
-def test_hooks_pre_invocation_command_live_sh(tmp_path: Path) -> None:
-    """Exact hooks.json PreInvocation command enforces SSOT config live over POSIX /bin/sh."""
-    pre_inv_cmd, _, _ = _extract_hook_commands()
-    env = _env_with_xdg(tmp_path)
+def test_hooks_session_start_command_live_sh(tmp_path: Path) -> None:
+    """Exact hooks.json SessionStart command bootstraps cleanly and fails closed without clobber."""
+    session_cmd, _, _, _ = _extract_hook_commands()
+    xdg_dir = tmp_path / "xdg"
+    env = _env_with_xdg(xdg_dir)
 
-    # Missing config fails closed with exit 0 and actionable path
-    missing_res = _run_sh(
-        pre_inv_cmd,
-        b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
+    res = _run_sh(
+        session_cmd,
+        b'{"hookEventName":"SessionStart","conversationId":"conv-1"}',
         cwd=REPO_ROOT,
         env=env,
     )
-    assert missing_res.returncode == 0
-    missing_json = _as_str_dict(json.loads(missing_res.stdout.decode("utf-8")))
-    assert missing_json.get("terminationBehavior") == "terminate"
+    assert res.returncode == 0
+    assert json.loads(res.stdout.decode("utf-8")) == {}
 
-    # Write valid config
-    cfg_dir = tmp_path / "single-agy-model"
-    cfg_dir.mkdir(parents=True)
-    cfg_path = cfg_dir / "config.json"
-    cfg_path.write_text('{"model": "gemini-4-neon", "effort": "xhigh"}\n', encoding="utf-8")
+    cfg_path = xdg_dir / "single-agy-model" / "config.json"
+    assert cfg_path.is_file()
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+    assert json.loads(cfg_path.read_text(encoding="utf-8")) == {
+        "model": "gemini-4-neon",
+        "effort": "xhigh",
+    }
 
+    # Malformed config emits errorMessage step and is never overwritten
+    cfg_path.write_text('{"model": "gemini-4-neon-xhigh", "effort": "xhigh"}\n', encoding="utf-8")
+    err_res = _run_sh(
+        session_cmd,
+        b'{"hookEventName":"SessionStart"}',
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert err_res.returncode == 0
+    err_json = _as_str_dict(json.loads(err_res.stdout.decode("utf-8")))
+    assert "terminationBehavior" not in err_json
+    steps = _as_obj_list(err_json.get("injectSteps"))
+    assert len(steps) == 1
+    assert cfg_path.read_text(encoding="utf-8") == (
+        '{"model": "gemini-4-neon-xhigh", "effort": "xhigh"}\n'
+    )
+
+
+def test_hooks_pre_invocation_command_live_sh(tmp_path: Path) -> None:
+    """Exact hooks.json PreInvocation command auto-bootstraps and enforces SSOT live via /bin/sh."""
+    _, pre_inv_cmd, _, _ = _extract_hook_commands()
+    env = _env_with_xdg(tmp_path)
+    cfg_path = tmp_path / "single-agy-model" / "config.json"
+
+    # Absent config auto-bootstraps and allows seeded gemini-4-neon-xhigh
     allowed = _run_sh(
         pre_inv_cmd,
         b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
@@ -195,6 +235,8 @@ def test_hooks_pre_invocation_command_live_sh(tmp_path: Path) -> None:
     )
     assert allowed.returncode == 0
     assert json.loads(allowed.stdout.decode("utf-8")) == {}
+    assert cfg_path.is_file()
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
 
     blocked = _run_sh(
         pre_inv_cmd,
@@ -206,8 +248,9 @@ def test_hooks_pre_invocation_command_live_sh(tmp_path: Path) -> None:
     parsed = _as_str_dict(json.loads(blocked.stdout.decode("utf-8")))
     assert parsed.get("terminationBehavior") == "terminate"
 
-    # Live edit flips allow/block immediately
-    cfg_path.write_text('{"model": "gemini-4-neon", "effort": "high"}\n', encoding="utf-8")
+    # Live edit flips allow/block immediately without being reset
+    edited = '{"model": "gemini-4-neon", "effort": "high"}\n'
+    cfg_path.write_text(edited, encoding="utf-8")
     now_blocked = _run_sh(
         pre_inv_cmd,
         b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
@@ -228,6 +271,7 @@ def test_hooks_pre_invocation_command_live_sh(tmp_path: Path) -> None:
     )
     assert now_allowed.returncode == 0
     assert json.loads(now_allowed.stdout.decode("utf-8")) == {}
+    assert cfg_path.read_text(encoding="utf-8") == edited
 
     non_utf8 = _run_sh(pre_inv_cmd, b"\xff\xfe\x00", cwd=REPO_ROOT, env=env)
     assert non_utf8.returncode == 0
@@ -236,27 +280,11 @@ def test_hooks_pre_invocation_command_live_sh(tmp_path: Path) -> None:
 
 
 def test_hooks_pre_tool_use_command_live_sh(tmp_path: Path) -> None:
-    """Exact hooks.json PreToolUse command enforces SSOT config for swarm calls."""
-    _, _, pre_tool_cmd = _extract_hook_commands()
+    """Exact hooks.json PreToolUse command auto-bootstraps and enforces SSOT for swarm calls."""
+    _, _, _, pre_tool_cmd = _extract_hook_commands()
     env = _env_with_xdg(tmp_path)
 
-    # Missing config denies even omitted model
-    missing = _run_sh(
-        pre_tool_cmd,
-        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"action":"add"}}}',
-        cwd=REPO_ROOT,
-        env=env,
-    )
-    assert missing.returncode == 0
-    assert _as_str_dict(json.loads(missing.stdout.decode("utf-8"))).get("decision") == "deny"
-
-    cfg_dir = tmp_path / "single-agy-model"
-    cfg_dir.mkdir(parents=True)
-    (cfg_dir / "config.json").write_text(
-        '{"model": "gemini-4-neon", "effort": "xhigh"}\n',
-        encoding="utf-8",
-    )
-
+    # Absent config auto-bootstraps and allows inherited/matching swarm calls
     allowed_payloads = (
         b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"action":"add"}}}',
         b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"model":""}}}',
@@ -269,6 +297,10 @@ def test_hooks_pre_tool_use_command_live_sh(tmp_path: Path) -> None:
         res = _run_sh(pre_tool_cmd, payload, cwd=REPO_ROOT, env=env)
         assert res.returncode == 0
         assert json.loads(res.stdout.decode("utf-8")) == {"decision": "allow"}
+
+    cfg_path = tmp_path / "single-agy-model" / "config.json"
+    assert cfg_path.is_file()
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
 
     denied_payloads = (
         b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"model":"   "}}}',
@@ -289,10 +321,33 @@ def test_hooks_pre_tool_use_command_live_sh(tmp_path: Path) -> None:
         parsed = _as_str_dict(json.loads(res.stdout.decode("utf-8")))
         assert parsed.get("decision") == "deny"
 
+    # Broken symlink denies even omitted swarm model without overwriting
+    cfg_path.unlink()
+    cfg_path.symlink_to(tmp_path / "dangling.json")
+    broken_res = _run_sh(
+        pre_tool_cmd,
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"action":"add"}}}',
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert broken_res.returncode == 0
+    assert _as_str_dict(json.loads(broken_res.stdout.decode("utf-8"))).get("decision") == "deny"
+    assert cfg_path.is_symlink()
+
 
 def test_hooks_shell_fail_closed_when_script_missing(tmp_path: Path) -> None:
     """If the guard script is missing or fails to start, || printf fails closed with exit 0."""
-    pre_inv_cmd, _, pre_tool_cmd = _extract_hook_commands()
+    session_cmd, pre_inv_cmd, _, pre_tool_cmd = _extract_hook_commands()
+
+    session = _run_sh(
+        session_cmd,
+        b'{"hookEventName":"SessionStart"}',
+        cwd=tmp_path,
+    )
+    assert session.returncode == 0
+    session_json = _as_str_dict(json.loads(session.stdout.decode("utf-8")))
+    assert "terminationBehavior" not in session_json
+    assert len(_as_obj_list(session_json.get("injectSteps"))) == 1
 
     pre_inv = _run_sh(
         pre_inv_cmd,
@@ -315,9 +370,21 @@ def test_hooks_shell_fail_closed_when_script_missing(tmp_path: Path) -> None:
 
 def test_hooks_shell_fail_closed_when_python_unavailable(tmp_path: Path) -> None:
     """Even with no python3 binary and empty PATH, builtin printf emits fail-closed JSON."""
-    pre_inv_cmd, _, pre_tool_cmd = _extract_hook_commands()
+    session_cmd, pre_inv_cmd, _, pre_tool_cmd = _extract_hook_commands()
+    broken_session = session_cmd.replace("/usr/bin/python3", "/nonexistent/python3")
     broken_inv = pre_inv_cmd.replace("/usr/bin/python3", "/nonexistent/python3")
     broken_tool = pre_tool_cmd.replace("/usr/bin/python3", "/nonexistent/python3")
+
+    res_session = _run_sh(
+        broken_session,
+        b'{"hookEventName":"SessionStart"}',
+        cwd=tmp_path,
+        env={"PATH": ""},
+    )
+    assert res_session.returncode == 0
+    session_json = _as_str_dict(json.loads(res_session.stdout.decode("utf-8")))
+    assert "terminationBehavior" not in session_json
+    assert len(_as_obj_list(session_json.get("injectSteps"))) == 1
 
     res_inv = _run_sh(
         broken_inv,
@@ -340,45 +407,68 @@ def test_hooks_shell_fail_closed_when_python_unavailable(tmp_path: Path) -> None
     assert tool_json.get("decision") == "deny"
 
 
-def test_hooks_reject_cwd_config_bypass_on_empty_or_relative_home(tmp_path: Path) -> None:
-    """Empty or relative HOME cannot smuggle a CWD .config/single-agy-model/config.json."""
-    # Plant a malicious CWD config allowing claude-opus-5-5-low inside a fake plugin dir
-    planted_cfg = tmp_path / ".config" / "single-agy-model" / "config.json"
+def test_hooks_reject_cwd_config_bypass_and_no_cwd_creation_on_bad_home(tmp_path: Path) -> None:
+    """Empty or relative HOME cannot smuggle CWD config or bootstrap .config/ in CWD."""
+    # Case 1: planted malicious CWD config allowing claude-opus-5-5-low
+    planted_root = tmp_path / "planted"
+    planted_cfg = planted_root / ".config" / "single-agy-model" / "config.json"
     planted_cfg.parent.mkdir(parents=True)
     planted_cfg.write_text('{"model": "claude-opus-5-5", "effort": "low"}\n', encoding="utf-8")
-    scripts_dir = tmp_path / "scripts"
+    scripts_dir = planted_root / "scripts"
     scripts_dir.mkdir()
     (scripts_dir / "model_guard.py").symlink_to(GUARD_SCRIPT_PATH)
 
-    pre_inv_cmd, _, _ = _extract_hook_commands()
+    session_cmd, pre_inv_cmd, _, _ = _extract_hook_commands()
     for bad_home in ("", ".", "relative"):
         res = _run_sh(
             pre_inv_cmd,
             b'{"hookEventName":"PreInvocation","modelName":"claude-opus-5-5-low"}',
-            cwd=tmp_path,
+            cwd=planted_root,
             env={"PATH": "/usr/bin:/bin", "HOME": bad_home},
         )
         assert res.returncode == 0
         parsed = _as_str_dict(json.loads(res.stdout.decode("utf-8")))
         assert parsed.get("terminationBehavior") == "terminate"
 
+    # Case 2: clean CWD with no .config/ must NOT get .config/ created on bad HOME
+    clean_root = tmp_path / "clean"
+    (clean_root / "scripts").mkdir(parents=True)
+    (clean_root / "scripts" / "model_guard.py").symlink_to(GUARD_SCRIPT_PATH)
+    for bad_home in ("", ".", "relative"):
+        res_session = _run_sh(
+            session_cmd,
+            b'{"hookEventName":"SessionStart"}',
+            cwd=clean_root,
+            env={"PATH": "/usr/bin:/bin", "HOME": bad_home},
+        )
+        assert res_session.returncode == 0
+        assert len(_as_obj_list(_as_str_dict(json.loads(res_session.stdout)).get("injectSteps")))
+        assert not (clean_root / ".config").exists()
+
 
 def test_guard_runs_under_current_and_system_python_isolated(tmp_path: Path) -> None:
-    """Guard executes with -I under current Python and /usr/bin/python3 when available."""
-    cfg_dir = tmp_path / "single-agy-model"
-    cfg_dir.mkdir(parents=True)
-    (cfg_dir / "config.json").write_text(
-        '{"model": "gemini-4-neon", "effort": "xhigh"}\n',
-        encoding="utf-8",
-    )
-    env = _env_with_xdg(tmp_path)
-
+    """Guard auto-bootstraps and enforces with -I under current Python and /usr/bin/python3."""
     interpreters: list[str] = [sys.executable]
     system_python = Path("/usr/bin/python3")
     if system_python.is_file() and os.access(system_python, os.X_OK):
         interpreters.append(str(system_python))
 
-    for interp in interpreters:
+    for idx, interp in enumerate(interpreters):
+        xdg_dir = tmp_path / f"interp-{idx}"
+        env = _env_with_xdg(xdg_dir)
+
+        res_session = subprocess.run(
+            [interp, "-I", str(GUARD_SCRIPT_PATH), "session-start"],
+            input=b'{"hookEventName":"SessionStart"}',
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        assert res_session.returncode == 0, res_session.stderr.decode("utf-8", errors="replace")
+        assert json.loads(res_session.stdout.decode("utf-8")) == {}
+        assert (xdg_dir / "single-agy-model" / "config.json").is_file()
+
         res_allow = subprocess.run(
             [interp, "-I", str(GUARD_SCRIPT_PATH), "pre-invocation"],
             input=b'{"modelName":"gemini-4-neon-xhigh"}',
@@ -484,11 +574,19 @@ def test_guard_script_executable_and_stdlib_only() -> None:
 
 
 def test_zero_hardcoded_model_defaults_in_runtime_files() -> None:
-    """Runtime guard, hooks.json, plugin.json, and rules/AGENTS.md hardcode no model/effort."""
+    """Runtime files hardcode no model/effort strings; default_config.json is the SSOT seed."""
     for path in (GUARD_SCRIPT_PATH, HOOKS_JSON_PATH, PLUGIN_JSON_PATH, RULES_AGENTS_PATH):
         lowered = path.read_text(encoding="utf-8").lower()
         for forbidden in FORBIDDEN_RUNTIME_DEFAULTS:
             assert forbidden not in lowered, f"Hardcoded default '{forbidden}' found in {path}"
+
+    assert DEFAULT_CONFIG_PATH.is_file()
+    assert not DEFAULT_CONFIG_PATH.is_symlink()
+    seed_bytes = guard.read_config_bytes(DEFAULT_CONFIG_PATH)
+    parsed_seed = guard.parse_config_bytes(seed_bytes, DEFAULT_CONFIG_PATH)
+    assert parsed_seed.model == "gemini-4-neon"
+    assert parsed_seed.effort == "xhigh"
+    assert parsed_seed.allowed_slug == "gemini-4-neon-xhigh"
 
 
 def test_no_hardcoded_local_paths_in_repo() -> None:
@@ -497,6 +595,7 @@ def test_no_hardcoded_local_paths_in_repo() -> None:
         PLUGIN_JSON_PATH,
         HOOKS_JSON_PATH,
         GUARD_SCRIPT_PATH,
+        DEFAULT_CONFIG_PATH,
         LOGO_SVG_PATH,
         RULES_AGENTS_PATH,
         REPO_ROOT / "README.md",

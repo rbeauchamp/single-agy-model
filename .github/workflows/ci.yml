@@ -77,16 +77,23 @@ jobs:
           python -c '
           import json, subprocess
           hooks = json.load(open("hooks.json", encoding="utf-8"))["single-agy-model-guard"]
-          cmds = [h["command"] for h in hooks["PreInvocation"]] + [
-              h["command"] for g in hooks["PreToolUse"] for h in g["hooks"]
-          ]
+          cmds = (
+              [h["command"] for h in hooks["SessionStart"]]
+              + [h["command"] for h in hooks["PreInvocation"]]
+              + [h["command"] for g in hooks["PreToolUse"] for h in g["hooks"]]
+          )
           for cmd in cmds:
               subprocess.run(["shellcheck", "-s", "sh", "-"], input=cmd, text=True, check=True)
           '
           tmpdir="$(mktemp -d)"
           trap 'rm -rf "$tmpdir"' EXIT
-          printf '{"modelName":"gemini-4-neon-xhigh"}' | XDG_CONFIG_HOME="$tmpdir" python -I ./scripts/model_guard.py pre-invocation | grep -q '"terminationBehavior":"terminate"'
-          mkdir -p "$tmpdir/single-agy-model"
-          printf '{"model":"gemini-4-neon","effort":"xhigh"}\n' > "$tmpdir/single-agy-model/config.json"
-          printf '{"modelName":"gemini-4-neon-xhigh"}' | XDG_CONFIG_HOME="$tmpdir" python -I ./scripts/model_guard.py pre-invocation | grep -qx '{}'
-          printf '{"modelName":"gemini-4-neon-high"}' | XDG_CONFIG_HOME="$tmpdir" python -I ./scripts/model_guard.py pre-invocation | grep -q '"terminationBehavior":"terminate"'
+          printf '{"hookEventName":"SessionStart"}' | XDG_CONFIG_HOME="$tmpdir/session" python -I ./scripts/model_guard.py session-start | grep -qx '{}'
+          test -f "$tmpdir/session/single-agy-model/config.json"
+          printf '{"modelName":"gemini-4-neon-xhigh"}' | XDG_CONFIG_HOME="$tmpdir/session" python -I ./scripts/model_guard.py pre-invocation | grep -qx '{}'
+          printf '{"modelName":"gemini-4-neon-high"}' | XDG_CONFIG_HOME="$tmpdir/session" python -I ./scripts/model_guard.py pre-invocation | grep -q '"terminationBehavior":"terminate"'
+          printf '{"modelName":"gemini-4-neon-xhigh"}' | XDG_CONFIG_HOME="$tmpdir/direct" python -I ./scripts/model_guard.py pre-invocation | grep -qx '{}'
+          test -f "$tmpdir/direct/single-agy-model/config.json"
+          mkdir -p "$tmpdir/broken/single-agy-model"
+          ln -s "$tmpdir/does-not-exist.json" "$tmpdir/broken/single-agy-model/config.json"
+          printf '{"modelName":"gemini-4-neon-xhigh"}' | XDG_CONFIG_HOME="$tmpdir/broken" python -I ./scripts/model_guard.py pre-invocation | grep -q '"terminationBehavior":"terminate"'
+          test -L "$tmpdir/broken/single-agy-model/config.json"

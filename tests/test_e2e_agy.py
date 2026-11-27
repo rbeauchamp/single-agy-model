@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -42,6 +43,7 @@ class IsolatedEnv:
 
     workspace: Path
     xdg_home: Path
+    staged_plugin: Path
 
     @property
     def config_path(self) -> Path:
@@ -180,46 +182,66 @@ def isolated_env() -> Iterator[IsolatedEnv]:
         xdg_home = root / "xdg"
         workspace.mkdir()
         xdg_home.mkdir()
-        _stage_plugin(workspace)
-        yield IsolatedEnv(workspace=workspace, xdg_home=xdg_home)
+        staged_plugin = _stage_plugin(workspace)
+        yield IsolatedEnv(workspace=workspace, xdg_home=xdg_home, staged_plugin=staged_plugin)
 
 
-def test_agy_plugin_validate_strict() -> None:
-    """Run agy plugin validate --strict and assert 0 errors and 0 warnings."""
-    res = subprocess.run(
-        [_resolve_agy_binary(), "plugin", "validate", "--strict", "--json", str(REPO_ROOT)],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
-    report = _as_str_dict(json.loads(res.stdout))
-    findings = report.get("findings")
-    assert findings == [], f"Unexpected findings: {findings}"
+def test_agy_plugin_validate_strict(isolated_env: IsolatedEnv) -> None:
+    """Run agy plugin validate --strict on both repo and staged payload with 0 findings."""
+    for target in (REPO_ROOT, isolated_env.staged_plugin):
+        res = subprocess.run(
+            [_resolve_agy_binary(), "plugin", "validate", "--strict", "--json", str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert res.returncode == 0, f"target={target}\nstdout={res.stdout}\nstderr={res.stderr}"
+        report = _as_str_dict(json.loads(res.stdout))
+        findings = report.get("findings")
+        assert findings == [], f"Unexpected findings for {target}: {findings}"
 
 
-def test_e2e_missing_config_fails_closed(isolated_env: IsolatedEnv) -> None:
-    """Missing SSOT config blocks execution before inference with actionable path and snippet."""
-    res = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
-    err = _assert_blocked_turn(res, "gemini-4-neon-xhigh")
-    assert str(isolated_env.config_path) in err
-    assert '"model": "<model-slug>"' in err
+def test_e2e_zero_step_auto_bootstrap_happy_path_and_live_edit(
+    isolated_env: IsolatedEnv,
+) -> None:
+    """Empty XDG_CONFIG_HOME auto-bootstraps 0o600 config, allows xhigh, and honors live edits."""
+    assert not isolated_env.config_path.exists()
+
+    # Zero-step happy path: absent config auto-bootstraps and allows gemini-4-neon-xhigh
+    ok_xhigh = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
+    _assert_allowed_turn(ok_xhigh, "gemini-4-neon-xhigh")
+
+    assert isolated_env.config_path.is_file()
+    assert not isolated_env.config_path.is_symlink()
+    assert stat.S_IMODE(isolated_env.config_path.stat().st_mode) == 0o600
+    assert json.loads(isolated_env.config_path.read_text(encoding="utf-8")) == {
+        "model": "gemini-4-neon",
+        "effort": "xhigh",
+    }
+    assert list(isolated_env.config_path.parent.iterdir()) == [isolated_env.config_path]
+
+    # Live SSOT config update (no reinstall, no restart): flip effort to "high"
+    edited = '{"model": "gemini-4-neon", "effort": "high"}\n'
+    _write_ssot_config(isolated_env, edited)
+
+    # Previously allowed xhigh is now blocked before inference (0 tokens)
+    blocked_xhigh = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
+    _assert_blocked_turn(blocked_xhigh, "gemini-4-neon-xhigh")
+
+    # Previously blocked high is now allowed, and config.json is never reset back to xhigh
+    ok_high = _run_agy_prompt(isolated_env, "gemini-4-neon-high")
+    _assert_allowed_turn(ok_high, "gemini-4-neon-high")
+    assert isolated_env.config_path.read_text(encoding="utf-8") == edited
 
 
-def test_e2e_malformed_config_fails_closed(isolated_env: IsolatedEnv) -> None:
-    """Malformed SSOT config fails closed before inference with zero tokens."""
-    _write_ssot_config(isolated_env, '{"model": "gemini-4-neon-xhigh", "effort": "xhigh"}\n')
-    res = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
-    err = _assert_blocked_turn(res, "gemini-4-neon-xhigh")
-    assert "already ends with '-xhigh'" in err
+def test_e2e_zero_step_auto_bootstrap_blocks_non_default_models(
+    isolated_env: IsolatedEnv,
+) -> None:
+    """Fresh empty XDG_CONFIG_HOME bootstraps config.json and blocks disallowed models pre-turn."""
+    assert not isolated_env.config_path.exists()
 
-
-def test_e2e_enforces_configured_model_and_live_ssot_update(isolated_env: IsolatedEnv) -> None:
-    """Verify blocking, happy path, and live SSOT config flip with zero plugin reinstall."""
-    _write_ssot_config(isolated_env, '{"model": "gemini-4-neon", "effort": "xhigh"}\n')
-
-    # Gate check first on a non-xhigh Gemini model, then test all disallowed families/efforts
+    # Gate check first on a non-xhigh Gemini model, then test other disallowed families/efforts
     disallowed_models = (
         "gemini-4-neon-high",
         "gemini-4-neon-low",
@@ -234,17 +256,37 @@ def test_e2e_enforces_configured_model_and_live_ssot_update(isolated_env: Isolat
         res = _run_agy_prompt(isolated_env, model)
         _assert_blocked_turn(res, model)
 
-    # Happy path for configured gemini-4-neon-xhigh
-    ok_xhigh = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
-    _assert_allowed_turn(ok_xhigh, "gemini-4-neon-xhigh")
+    assert isolated_env.config_path.is_file()
+    assert stat.S_IMODE(isolated_env.config_path.stat().st_mode) == 0o600
 
-    # Live SSOT config update (no reinstall, no restart): flip effort to "high"
-    _write_ssot_config(isolated_env, '{"model": "gemini-4-neon", "effort": "high"}\n')
 
-    # Previously allowed xhigh is now blocked before inference (0 tokens)
-    blocked_xhigh = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
-    _assert_blocked_turn(blocked_xhigh, "gemini-4-neon-xhigh")
+def test_e2e_malformed_broken_symlink_and_readonly_fail_closed_without_overwrite(
+    isolated_env: IsolatedEnv,
+) -> None:
+    """Malformed config, broken symlink, and read-only XDG_CONFIG_HOME all fail closed intact."""
+    # 1. Malformed config is never overwritten
+    bad_text = '{"model": "gemini-4-neon-xhigh", "effort": "xhigh"}\n'
+    _write_ssot_config(isolated_env, bad_text)
+    res_bad = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
+    err_bad = _assert_blocked_turn(res_bad, "gemini-4-neon-xhigh")
+    assert "already ends with '-xhigh'" in err_bad
+    assert isolated_env.config_path.read_text(encoding="utf-8") == bad_text
 
-    # Previously blocked high is now allowed
-    ok_high = _run_agy_prompt(isolated_env, "gemini-4-neon-high")
-    _assert_allowed_turn(ok_high, "gemini-4-neon-high")
+    # 2. Broken symlink is never overwritten
+    isolated_env.config_path.unlink()
+    dangling = isolated_env.xdg_home / "does-not-exist.json"
+    isolated_env.config_path.symlink_to(dangling)
+    res_sym = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
+    _assert_blocked_turn(res_sym, "gemini-4-neon-xhigh")
+    assert isolated_env.config_path.is_symlink()
+    assert isolated_env.config_path.readlink() == dangling
+
+    # 3. Read-only XDG_CONFIG_HOME fails closed cleanly
+    if os.geteuid() != 0:
+        shutil.rmtree(isolated_env.config_path.parent)
+        isolated_env.xdg_home.chmod(0o500)
+        try:
+            res_ro = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh")
+            _assert_blocked_turn(res_ro, "gemini-4-neon-xhigh")
+        finally:
+            isolated_env.xdg_home.chmod(0o700)

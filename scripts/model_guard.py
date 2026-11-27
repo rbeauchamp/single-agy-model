@@ -9,16 +9,24 @@ single-source-of-truth configuration file fresh on every invocation from:
   to a non-empty absolute path (per the XDG Base Directory Specification).
 - ``~/.config/single-agy-model/config.json`` otherwise.
 
-No default model or effort is hardcoded. If the config file is missing, unreadable,
-or invalid, both hooks fail closed before inference with exit code 0 and an actionable
-message showing the resolved path and required JSON structure.
+No default model or effort is hardcoded in runtime code. If the resolved config
+path does not exist yet (checked via ``os.lstat`` without following symlinks),
+the guard atomically bootstraps it (mode ``0o600``) from the strictly validated
+bundled seed at ``scripts/default_config.json`` without ever overwriting an
+existing file, symlink, directory, or FIFO. If bootstrapping fails or an
+existing config is unreadable or invalid, all hooks fail closed before inference
+with exit code 0 and an actionable message showing the resolved path and
+required JSON structure.
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 from dataclasses import dataclass
@@ -31,6 +39,7 @@ from typing import (
     NoReturn,
     TextIO,
     TypedDict,
+    Union,
     cast,
     overload,
 )
@@ -40,15 +49,19 @@ if TYPE_CHECKING:
 
 CONFIG_DIR_NAME: Final[str] = "single-agy-model"
 CONFIG_FILE_NAME: Final[str] = "config.json"
+DEFAULT_CONFIG_FILE_NAME: Final[str] = "default_config.json"
+DEFAULT_CONFIG_PATH: Final[Path] = Path(__file__).resolve().with_name(DEFAULT_CONFIG_FILE_NAME)
 REQUIRED_CONFIG_KEYS: Final[frozenset[str]] = frozenset({"model", "effort"})
 
 MODEL_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9][a-z0-9._-]*", re.ASCII)
 EFFORT_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9][a-z0-9_-]*", re.ASCII)
 
+EXPECTED_SESSION_START_EVENT: Final[str] = "SessionStart"
 EXPECTED_PRE_INVOCATION_EVENT: Final[str] = "PreInvocation"
 EXPECTED_PRE_TOOL_USE_EVENT: Final[str] = "PreToolUse"
 EXPECTED_SWARM_TOOL_NAME: Final[str] = "swarm"
 
+CMD_SESSION_START: Final = "session-start"
 CMD_PRE_INVOCATION: Final = "pre-invocation"
 CMD_PRE_TOOL_USE_SWARM: Final = "pre-tool-use-swarm"
 
@@ -59,9 +72,13 @@ READ_CHUNK_BYTES: Final[int] = 8192
 MAX_DISPLAY_VALUE_CHARS: Final[int] = 120
 EXPECTED_CLI_ARGC: Final[int] = 2
 
+DIR_MODE: Final[int] = 0o700
+CONFIG_FILE_MODE: Final[int] = 0o600
+TEMP_FILE_MAX_ATTEMPTS: Final[int] = 5
+
 CONFIG_SNIPPET: Final[str] = '{\n  "model": "<model-slug>",\n  "effort": "<effort-or-null>"\n}'
 
-HookMode = Literal["pre-invocation", "pre-tool-use-swarm"]
+HookMode = Literal["session-start", "pre-invocation", "pre-tool-use-swarm"]
 
 
 @dataclass(frozen=True)
@@ -84,6 +101,16 @@ class InjectErrorStep(TypedDict):
     """Injected error step displayed to the user without invoking the model."""
 
     errorMessage: ErrorMessagePayload
+
+
+class SessionStartOkResponse(TypedDict):
+    """Empty SessionStart response emitting zero injected clutter."""
+
+
+class SessionStartErrorResponse(TypedDict):
+    """SessionStart response surfacing a fail-closed bootstrap or validation error."""
+
+    injectSteps: list[InjectErrorStep]
 
 
 class PreInvocationAllowResponse(TypedDict):
@@ -110,16 +137,30 @@ class PreToolUseDenyResponse(TypedDict):
     reason: str
 
 
+HookResponse = Union[
+    SessionStartOkResponse,
+    SessionStartErrorResponse,
+    PreInvocationAllowResponse,
+    PreInvocationBlockResponse,
+    PreToolUseAllowResponse,
+    PreToolUseDenyResponse,
+]
+
+
 class PayloadError(ValueError):
     """Raised when hook stdin cannot be read, decoded, or parsed as a strict JSON object."""
 
 
 class ConfigError(ValueError):
-    """Raised when the local SSOT config file is missing, unreadable, or invalid."""
+    """Raised when local SSOT config is missing, unreadable, unbootstrappable, or invalid."""
 
 
 class _StrictJsonError(ValueError):
     """Internal error raised for strict JSON policy violations (duplicates, constants, big nums)."""
+
+
+class _ConfigDetailError(ValueError):
+    """Internal error carrying an unformatted config read or validation detail."""
 
 
 def _format_value_for_message(value: object) -> str:
@@ -137,6 +178,19 @@ def _format_value_for_message(value: object) -> str:
 def _format_config_guidance(config_path: Path, detail: str) -> str:
     """Format an actionable fail-closed error showing config path and required 4-line JSON."""
     return f"{detail} Create or fix '{config_path}' with:\n{CONFIG_SNIPPET}"
+
+
+def _error_session_start(message: str) -> SessionStartErrorResponse:
+    """Build a fail-closed SessionStart error response."""
+    return {
+        "injectSteps": [
+            {
+                "errorMessage": {
+                    "userMessage": f"Blocked by single-agy-model: {message}",
+                }
+            }
+        ]
+    }
 
 
 def _block_pre_invocation(message: str) -> PreInvocationBlockResponse:
@@ -298,12 +352,12 @@ def resolve_config_path(
     return base_home / ".config" / CONFIG_DIR_NAME / CONFIG_FILE_NAME
 
 
-def _open_config_fd(config_path: Path) -> int:
-    """Open ``config_path`` read-only and non-blocking so FIFOs never hang."""
-    path_str = os.fspath(config_path)
+def _open_regular_file_fd(file_path: Path, label: str) -> int:
+    """Open ``file_path`` read-only and non-blocking so FIFOs never hang."""
+    path_str = os.fspath(file_path)
     if "\x00" in path_str:
-        msg = _format_config_guidance(config_path, "Invalid config path containing NUL byte.")
-        raise ConfigError(msg)
+        msg = f"Invalid {label} path containing NUL byte."
+        raise _ConfigDetailError(msg)
 
     flags = os.O_RDONLY
     if hasattr(os, "O_NONBLOCK"):
@@ -314,41 +368,29 @@ def _open_config_fd(config_path: Path) -> int:
     try:
         return os.open(path_str, flags)
     except FileNotFoundError as exc:
-        msg = _format_config_guidance(config_path, f"Config file not found at '{config_path}'.")
-        raise ConfigError(msg) from exc
+        msg = f"{label} not found at '{file_path}'."
+        raise _ConfigDetailError(msg) from exc
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
-        msg = _format_config_guidance(
-            config_path,
-            f"Cannot open config file '{config_path}' ({reason}).",
-        )
-        raise ConfigError(msg) from exc
+        msg = f"Cannot open {label} '{file_path}' ({reason})."
+        raise _ConfigDetailError(msg) from exc
 
 
-def _read_regular_fd(fd: int, config_path: Path, max_bytes: int) -> bytes:
+def _read_regular_fd(fd: int, file_path: Path, max_bytes: int, label: str) -> bytes:
     """Verify an open file descriptor is a regular file and read up to ``max_bytes``."""
     try:
         file_stat = os.fstat(fd)
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
-        msg = _format_config_guidance(
-            config_path,
-            f"Failed inspecting config file '{config_path}' ({reason}).",
-        )
-        raise ConfigError(msg) from exc
+        msg = f"Failed inspecting {label} '{file_path}' ({reason})."
+        raise _ConfigDetailError(msg) from exc
 
     if not stat.S_ISREG(file_stat.st_mode):
-        msg = _format_config_guidance(
-            config_path,
-            f"Config path '{config_path}' is not a regular file.",
-        )
-        raise ConfigError(msg)
+        msg = f"{label} path '{file_path}' is not a regular file."
+        raise _ConfigDetailError(msg)
     if file_stat.st_size > max_bytes:
-        msg = _format_config_guidance(
-            config_path,
-            f"Config file '{config_path}' exceeded the {max_bytes}-byte limit.",
-        )
-        raise ConfigError(msg)
+        msg = f"{label} '{file_path}' exceeded the {max_bytes}-byte limit."
+        raise _ConfigDetailError(msg)
 
     chunks: list[bytes] = []
     total = 0
@@ -361,75 +403,71 @@ def _read_regular_fd(fd: int, config_path: Path, max_bytes: int) -> bytes:
             total += len(chunk)
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
-        msg = _format_config_guidance(
-            config_path,
-            f"Failed reading config file '{config_path}' ({reason}).",
-        )
-        raise ConfigError(msg) from exc
+        msg = f"Failed reading {label} '{file_path}' ({reason})."
+        raise _ConfigDetailError(msg) from exc
 
     raw = b"".join(chunks)
     if len(raw) > max_bytes:
-        msg = _format_config_guidance(
-            config_path,
-            f"Config file '{config_path}' exceeded the {max_bytes}-byte limit.",
-        )
-        raise ConfigError(msg)
+        msg = f"{label} '{file_path}' exceeded the {max_bytes}-byte limit."
+        raise _ConfigDetailError(msg)
     return raw
 
 
-def read_config_bytes(config_path: Path, *, max_bytes: int = MAX_CONFIG_BYTES) -> bytes:
-    """Safely read bounded bytes from a regular file (following symlinks, rejecting FIFOs/dirs)."""
-    fd = _open_config_fd(config_path)
+def _read_regular_file_bytes(file_path: Path, max_bytes: int, label: str) -> bytes:
+    """Safely read bounded bytes from a regular file, raising ``_ConfigDetailError`` on error."""
+    fd = _open_regular_file_fd(file_path, label)
     try:
-        return _read_regular_fd(fd, config_path, max_bytes)
+        return _read_regular_fd(fd, file_path, max_bytes, label)
     finally:
         os.close(fd)
 
 
-def parse_config_bytes(
+def read_config_bytes(config_path: Path, *, max_bytes: int = MAX_CONFIG_BYTES) -> bytes:
+    """Safely read bounded bytes from a regular file (following symlinks, rejecting FIFOs/dirs)."""
+    try:
+        return _read_regular_file_bytes(config_path, max_bytes, "Config file")
+    except _ConfigDetailError as exc:
+        msg = _format_config_guidance(config_path, str(exc))
+        raise ConfigError(msg) from exc
+
+
+def _validate_config_bytes(
     raw_bytes: bytes,
     config_path: Path,
     *,
-    max_bytes: int = MAX_CONFIG_BYTES,
+    max_bytes: int,
+    label: str,
 ) -> ModelPolicyConfig:
-    """Validate raw SSOT config bytes against the closed ``{model, effort}`` schema."""
+    """Validate raw config bytes against the closed ``{model, effort}`` schema."""
     try:
         cfg = _parse_strict_json_object(
             raw_bytes,
             max_bytes=max_bytes,
-            label=f"Config file '{config_path}'",
+            label=label,
         )
     except ValueError as exc:
-        msg = _format_config_guidance(config_path, str(exc))
-        raise ConfigError(msg) from exc
+        raise _ConfigDetailError(str(exc)) from exc
 
     keys = set(cfg.keys())
     unknown_keys = sorted(keys - REQUIRED_CONFIG_KEYS)
     if unknown_keys:
         joined = ", ".join(ascii(key) for key in unknown_keys)
-        msg = _format_config_guidance(
-            config_path,
-            f"Config file '{config_path}' contains unknown key(s): {joined}.",
-        )
-        raise ConfigError(msg)
+        msg = f"{label} contains unknown key(s): {joined}."
+        raise _ConfigDetailError(msg)
 
     missing_keys = sorted(REQUIRED_CONFIG_KEYS - keys)
     if missing_keys:
         joined = ", ".join(ascii(key) for key in missing_keys)
-        msg = _format_config_guidance(
-            config_path,
-            f"Config file '{config_path}' is missing required key(s): {joined}.",
-        )
-        raise ConfigError(msg)
+        msg = f"{label} is missing required key(s): {joined}."
+        raise _ConfigDetailError(msg)
 
     model = cfg["model"]
     if not isinstance(model, str) or MODEL_SLUG_RE.fullmatch(model) is None:
-        msg = _format_config_guidance(
-            config_path,
+        msg = (
             f"Config 'model' ({_format_value_for_message(model)}) must match "
-            "'^[a-z0-9][a-z0-9._-]*$'.",
+            "'^[a-z0-9][a-z0-9._-]*$'."
         )
-        raise ConfigError(msg)
+        raise _ConfigDetailError(msg)
 
     effort = cfg["effort"]
     if effort is None:
@@ -441,21 +479,19 @@ def parse_config_bytes(
         )
 
     if not isinstance(effort, str) or EFFORT_SLUG_RE.fullmatch(effort) is None:
-        msg = _format_config_guidance(
-            config_path,
+        msg = (
             f"Config 'effort' ({_format_value_for_message(effort)}) must be null or match "
-            "'^[a-z0-9][a-z0-9_-]*$'.",
+            "'^[a-z0-9][a-z0-9_-]*$'."
         )
-        raise ConfigError(msg)
+        raise _ConfigDetailError(msg)
 
     suffix = f"-{effort}"
     if model.endswith(suffix):
-        msg = _format_config_guidance(
-            config_path,
+        msg = (
             f"Config 'model' ({_format_value_for_message(model)}) already ends with "
-            f"'{suffix}'; remove the duplicate effort suffix from 'model' or set 'effort' to null.",
+            f"'{suffix}'; remove the duplicate effort suffix from 'model' or set 'effort' to null."
         )
-        raise ConfigError(msg)
+        raise _ConfigDetailError(msg)
 
     return ModelPolicyConfig(
         model=model,
@@ -465,16 +501,267 @@ def parse_config_bytes(
     )
 
 
+def parse_config_bytes(
+    raw_bytes: bytes,
+    config_path: Path,
+    *,
+    max_bytes: int = MAX_CONFIG_BYTES,
+) -> ModelPolicyConfig:
+    """Validate raw SSOT config bytes against the closed ``{model, effort}`` schema."""
+    try:
+        return _validate_config_bytes(
+            raw_bytes,
+            config_path,
+            max_bytes=max_bytes,
+            label=f"Config file '{config_path}'",
+        )
+    except _ConfigDetailError as exc:
+        msg = _format_config_guidance(config_path, str(exc))
+        raise ConfigError(msg) from exc
+
+
+def _load_validated_seed_bytes(
+    seed_path: Path,
+    config_path: Path,
+    max_bytes: int,
+) -> bytes:
+    """Read and strictly validate the bundled seed file before creating any user config files."""
+    try:
+        seed_bytes = _read_regular_file_bytes(seed_path, max_bytes, "Bundled default config")
+        _validate_config_bytes(
+            seed_bytes,
+            seed_path,
+            max_bytes=max_bytes,
+            label=f"Bundled default config '{seed_path}'",
+        )
+    except _ConfigDetailError as exc:
+        msg = _format_config_guidance(
+            config_path,
+            f"Cannot bootstrap config from bundled default '{seed_path}': {exc}",
+        )
+        raise ConfigError(msg) from exc
+    return seed_bytes
+
+
+def _open_bootstrap_dir_fd(parent_dir: Path, config_path: Path) -> int:
+    """Open ``parent_dir`` without following a symlink at the leaf directory."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+
+    try:
+        return os.open(os.fspath(parent_dir), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and parent_dir.is_symlink()):
+            detail = f"Refusing to bootstrap config inside symlinked directory '{parent_dir}'."
+        else:
+            reason = exc.strerror or type(exc).__name__
+            detail = f"Cannot open config directory '{parent_dir}' ({reason})."
+        msg = _format_config_guidance(config_path, detail)
+        raise ConfigError(msg) from exc
+
+
+def _create_temp_config_fd(dir_fd: int, config_path: Path) -> tuple[str, int]:
+    """Create a unique sibling temp file in ``dir_fd`` with mode ``0o600``."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+
+    last_exc: OSError | None = None
+    for _ in range(TEMP_FILE_MAX_ATTEMPTS):
+        tmp_name = f".{config_path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(tmp_name, flags, CONFIG_FILE_MODE, dir_fd=dir_fd)
+        except FileExistsError as exc:
+            last_exc = exc
+            continue
+        except OSError as exc:
+            reason = exc.strerror or type(exc).__name__
+            msg = _format_config_guidance(
+                config_path,
+                f"Cannot create temporary bootstrap file in '{config_path.parent}' ({reason}).",
+            )
+            raise ConfigError(msg) from exc
+        else:
+            return tmp_name, fd
+
+    reason = (last_exc.strerror if last_exc is not None else None) or "File exists"
+    msg = _format_config_guidance(
+        config_path,
+        f"Cannot create unique temporary bootstrap file in '{config_path.parent}' ({reason}).",
+    )
+    raise ConfigError(msg) from last_exc
+
+
+def _write_all_fd(fd: int, data: bytes, config_path: Path) -> None:
+    """Write all bytes in ``data`` to ``fd``, handling short writes cleanly."""
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        try:
+            chunk_len = os.write(fd, view[written:])
+        except OSError as exc:
+            reason = exc.strerror or type(exc).__name__
+            msg = _format_config_guidance(
+                config_path,
+                f"Cannot write temporary bootstrap config for '{config_path}' ({reason}).",
+            )
+            raise ConfigError(msg) from exc
+        if chunk_len <= 0:
+            msg = _format_config_guidance(
+                config_path,
+                f"Cannot write temporary bootstrap config for '{config_path}' (short write).",
+            )
+            raise ConfigError(msg)
+        written += chunk_len
+
+
+def _close_bootstrap_tmp_fd(fd: int, config_path: Path) -> None:
+    """Close temporary bootstrap file descriptor, wrapping flush/close errors as ConfigError."""
+    try:
+        os.close(fd)
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        msg = _format_config_guidance(
+            config_path,
+            f"Cannot finalize temporary bootstrap config for '{config_path}' ({reason}).",
+        )
+        raise ConfigError(msg) from exc
+
+
+def _link_bootstrap_config(dir_fd: int, tmp_name: str, config_path: Path) -> None:
+    """Atomically publish ``tmp_name`` to ``config_path.name`` without overwriting."""
+    try:
+        os.link(tmp_name, config_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except FileExistsError:
+        # A concurrent hook or an existing entry already occupies config_path; never overwrite.
+        return
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        unsupported_link_errnos = {
+            errno.EPERM,
+            errno.ENOTSUP,
+            errno.EOPNOTSUPP,
+            errno.ENOSYS,
+            errno.EXDEV,
+        }
+        if exc.errno in unsupported_link_errnos:
+            detail = (
+                f"Filesystem does not support atomic non-overwriting link for "
+                f"'{config_path}' ({reason}); refusing to overwrite."
+            )
+        else:
+            detail = f"Cannot publish bootstrap config '{config_path}' ({reason})."
+        msg = _format_config_guidance(config_path, detail)
+        raise ConfigError(msg) from exc
+
+
+def _write_and_publish_bootstrap_config(
+    dir_fd: int,
+    seed_bytes: bytes,
+    config_path: Path,
+) -> None:
+    """Write ``seed_bytes`` to a unique temp file in ``dir_fd`` and link it atomically."""
+    tmp_name, tmp_fd = _create_temp_config_fd(dir_fd, config_path)
+    try:
+        tmp_closed = False
+        try:
+            _write_all_fd(tmp_fd, seed_bytes, config_path)
+            tmp_closed = True
+            _close_bootstrap_tmp_fd(tmp_fd, config_path)
+        finally:
+            if not tmp_closed:
+                with contextlib.suppress(OSError):
+                    os.close(tmp_fd)
+        _link_bootstrap_config(dir_fd, tmp_name, config_path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+
+
+def ensure_config(
+    *,
+    config_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    home_dir: Path | None = None,
+    default_config_path: Path | None = None,
+    max_bytes: int = MAX_CONFIG_BYTES,
+) -> Path:
+    """Atomically bootstrap the local SSOT config if absent, never overwriting existing entries."""
+    resolved_path = (
+        resolve_config_path(env=env, home_dir=home_dir) if config_path is None else config_path
+    )
+    path_str = os.fspath(resolved_path)
+    if "\x00" in path_str:
+        msg = _format_config_guidance(resolved_path, "Invalid config path containing NUL byte.")
+        raise ConfigError(msg)
+
+    try:
+        os.lstat(path_str)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        msg = _format_config_guidance(
+            resolved_path,
+            f"Cannot inspect config path '{resolved_path}' ({reason}).",
+        )
+        raise ConfigError(msg) from exc
+    else:
+        return resolved_path
+
+    if resolved_path.name in {"", ".", ".."}:
+        msg = _format_config_guidance(
+            resolved_path,
+            f"Invalid config filename for '{resolved_path}'.",
+        )
+        raise ConfigError(msg)
+
+    seed_path = DEFAULT_CONFIG_PATH if default_config_path is None else default_config_path
+    seed_bytes = _load_validated_seed_bytes(seed_path, resolved_path, max_bytes)
+
+    parent_dir = resolved_path.parent
+    try:
+        parent_dir.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        msg = _format_config_guidance(
+            resolved_path,
+            f"Cannot create config directory '{parent_dir}' ({reason}).",
+        )
+        raise ConfigError(msg) from exc
+
+    dir_fd = _open_bootstrap_dir_fd(parent_dir, resolved_path)
+    try:
+        _write_and_publish_bootstrap_config(dir_fd, seed_bytes, resolved_path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+
+    return resolved_path
+
+
 def load_config(
     *,
     config_path: Path | None = None,
     env: Mapping[str, str] | None = None,
     home_dir: Path | None = None,
+    default_config_path: Path | None = None,
     max_bytes: int = MAX_CONFIG_BYTES,
 ) -> ModelPolicyConfig:
-    """Load and strictly validate the local SSOT configuration file fresh from disk."""
-    resolved_path = (
-        resolve_config_path(env=env, home_dir=home_dir) if config_path is None else config_path
+    """Auto-bootstrap (if absent) and strictly validate the local SSOT config fresh from disk."""
+    resolved_path = ensure_config(
+        config_path=config_path,
+        env=env,
+        home_dir=home_dir,
+        default_config_path=default_config_path,
+        max_bytes=max_bytes,
     )
     raw_bytes = read_config_bytes(resolved_path, max_bytes=max_bytes)
     return parse_config_bytes(raw_bytes, resolved_path, max_bytes=max_bytes)
@@ -520,6 +807,21 @@ def _validate_hook_event(data: dict[str, object], expected_event: str) -> str | 
             f"expected '{expected_event}'."
         )
     return None
+
+
+def evaluate_session_start(
+    payload: object,
+) -> SessionStartOkResponse | SessionStartErrorResponse:
+    """Validate a ``SessionStart`` hook payload envelope."""
+    data = _narrow_str_dict(payload)
+    if data is None:
+        return _error_session_start("Invalid SessionStart payload: expected a JSON object.")
+
+    event_error = _validate_hook_event(data, EXPECTED_SESSION_START_EVENT)
+    if event_error is not None:
+        return _error_session_start(event_error)
+
+    return {}
 
 
 def evaluate_pre_invocation(
@@ -621,16 +923,18 @@ def evaluate_pre_tool_use_swarm(
     return {"decision": "allow"}
 
 
-def _serialize_response(
-    response: (
-        PreInvocationAllowResponse
-        | PreInvocationBlockResponse
-        | PreToolUseAllowResponse
-        | PreToolUseDenyResponse
-    ),
-) -> str:
+def _serialize_response(response: HookResponse) -> str:
     """Serialize a hook response as compact ASCII-only JSON with a trailing newline."""
     return json.dumps(response, ensure_ascii=True, separators=(",", ":")) + "\n"
+
+
+def _fail_hook(mode: HookMode, message: str) -> HookResponse:
+    """Build the fail-closed response matching ``mode``."""
+    if mode == CMD_SESSION_START:
+        return _error_session_start(message)
+    if mode == CMD_PRE_INVOCATION:
+        return _block_pre_invocation(message)
+    return _deny_swarm(message)
 
 
 def parse_mode(argv: Sequence[str]) -> HookMode | None:
@@ -638,11 +942,24 @@ def parse_mode(argv: Sequence[str]) -> HookMode | None:
     if len(argv) != EXPECTED_CLI_ARGC:
         return None
     subcommand = argv[1]
+    if subcommand == CMD_SESSION_START:
+        return CMD_SESSION_START
     if subcommand == CMD_PRE_INVOCATION:
         return CMD_PRE_INVOCATION
     if subcommand == CMD_PRE_TOOL_USE_SWARM:
         return CMD_PRE_TOOL_USE_SWARM
     return None
+
+
+@overload
+def run_hook(
+    mode: Literal["session-start"],
+    stdin_stream: BinaryIO,
+    *,
+    config_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    max_stdin_bytes: int = MAX_STDIN_BYTES,
+) -> SessionStartOkResponse | SessionStartErrorResponse: ...
 
 
 @overload
@@ -675,12 +992,7 @@ def run_hook(
     config_path: Path | None = None,
     env: Mapping[str, str] | None = None,
     max_stdin_bytes: int = MAX_STDIN_BYTES,
-) -> (
-    PreInvocationAllowResponse
-    | PreInvocationBlockResponse
-    | PreToolUseAllowResponse
-    | PreToolUseDenyResponse
-): ...
+) -> HookResponse: ...
 
 
 def run_hook(
@@ -690,27 +1002,24 @@ def run_hook(
     config_path: Path | None = None,
     env: Mapping[str, str] | None = None,
     max_stdin_bytes: int = MAX_STDIN_BYTES,
-) -> (
-    PreInvocationAllowResponse
-    | PreInvocationBlockResponse
-    | PreToolUseAllowResponse
-    | PreToolUseDenyResponse
-):
+) -> HookResponse:
     """Execute the guard for ``mode`` on ``stdin_stream``, always failing closed on error."""
     try:
         payload = read_stdin_payload(stdin_stream, max_bytes=max_stdin_bytes)
+        if mode == CMD_SESSION_START:
+            session_check = evaluate_session_start(payload)
+            if "injectSteps" in session_check:
+                return session_check
+            load_config(config_path=config_path, env=env)
+            return {}
         config = load_config(config_path=config_path, env=env)
         if mode == CMD_PRE_INVOCATION:
             return evaluate_pre_invocation(payload, config.allowed_slug)
         return evaluate_pre_tool_use_swarm(payload, config.allowed_slug)
     except (PayloadError, ConfigError) as exc:
-        if mode == CMD_PRE_INVOCATION:
-            return _block_pre_invocation(str(exc))
-        return _deny_swarm(str(exc))
+        return _fail_hook(mode, str(exc))
     except Exception:  # noqa: BLE001 — fail closed on any unexpected I/O or runtime error
-        if mode == CMD_PRE_INVOCATION:
-            return _block_pre_invocation("Unexpected error while evaluating hook guard.")
-        return _deny_swarm("Unexpected error while evaluating hook guard.")
+        return _fail_hook(mode, "Unexpected error while evaluating hook guard.")
 
 
 def main(
@@ -729,7 +1038,9 @@ def main(
 
     mode = parse_mode(effective_argv)
     if mode is None:
-        effective_stderr.write("Usage: model_guard.py <pre-invocation|pre-tool-use-swarm>\n")
+        effective_stderr.write(
+            "Usage: model_guard.py <session-start|pre-invocation|pre-tool-use-swarm>\n"
+        )
         effective_stderr.flush()
         return 2
 

@@ -1,6 +1,13 @@
 {
   "single-agy-model-guard": {
     "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "if [ -x /usr/bin/python3 ]; then p=/usr/bin/python3; else p=python3; fi; \"$p\" -I ./scripts/model_guard.py session-start || printf '%s\\n' '{\"injectSteps\":[{\"errorMessage\":{\"userMessage\":\"Blocked by single-agy-model: guard script failed to execute; failing closed.\"}}]}'",
+        "timeout": 10
+      }
+    ],
     "PreInvocation": [
       {
         "type": "command",

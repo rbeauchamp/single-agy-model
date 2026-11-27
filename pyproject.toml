@@ -1,6 +1,6 @@
 [project]
 name = "single-agy-model"
-version = "1.0.1"
+version = "1.1.0"
 description = "Antigravity plugin enforcing a single locally configured model and effort across sessions and swarms."
 readme = "README.md"
 license = { text = "MIT" }

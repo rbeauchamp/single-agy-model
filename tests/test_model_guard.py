@@ -1,11 +1,15 @@
 # Copyright (c) 2026 Richard Beauchamp
-"""Unit, config-SSOT, adversarial edge-case, binary stdin, and CLI tests for model_guard."""
+"""Unit, auto-bootstrap, security, concurrency, binary stdin, and CLI tests for model_guard."""
 
 from __future__ import annotations
 
+import concurrent.futures
+import errno
 import io
 import json
 import os
+import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -13,6 +17,10 @@ from typing import cast
 
 import model_guard as guard
 import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+GUARD_SCRIPT_PATH = REPO_ROOT / "scripts" / "model_guard.py"
+DEFAULT_SEED_PATH = REPO_ROOT / "scripts" / "default_config.json"
 
 
 class _FailingBinaryStream(io.BytesIO):
@@ -68,6 +76,22 @@ def _write_config(
     else:
         cfg_path.write_text(content, encoding="utf-8")
     return cfg_path
+
+
+def _assert_session_start_error(
+    response: guard.SessionStartOkResponse | guard.SessionStartErrorResponse,
+) -> str:
+    """Assert a SessionStart response emits an errorMessage step without terminationBehavior."""
+    raw = _as_str_dict(response)
+    assert "terminationBehavior" not in raw
+    inject_steps = _as_obj_list(raw.get("injectSteps"))
+    assert len(inject_steps) == 1
+    step = _as_str_dict(inject_steps[0])
+    err = _as_str_dict(step.get("errorMessage"))
+    user_msg = err.get("userMessage")
+    assert isinstance(user_msg, str)
+    assert "Blocked by single-agy-model:" in user_msg
+    return user_msg
 
 
 def _assert_pre_invocation_blocked(
@@ -160,16 +184,412 @@ def test_resolve_config_path_uses_absolute_env_home(tmp_path: Path) -> None:
         "/abs/with/\x00/nul",
     ],
 )
-def test_resolve_config_path_rejects_empty_relative_or_nul_home(bad_home: str) -> None:
-    """Empty, relative, or NUL-containing HOME fails closed instead of reading CWD."""
+def test_resolve_config_path_rejects_empty_relative_or_nul_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_home: str,
+) -> None:
+    """Empty, relative, or NUL-containing HOME fails closed without creating .config in CWD."""
+    monkeypatch.chdir(tmp_path)
     with pytest.raises(guard.ConfigError, match="Invalid HOME"):
-        guard.resolve_config_path(env={"HOME": bad_home})
+        guard.load_config(env={"HOME": bad_home})
+    assert not (tmp_path / ".config").exists()
 
 
 def test_resolve_config_path_rejects_relative_home_dir() -> None:
     """Relative explicit home_dir fails closed."""
     with pytest.raises(guard.ConfigError, match="Invalid home_dir"):
         guard.resolve_config_path(env={}, home_dir=Path("relative/home"))
+
+
+# --- Auto-Bootstrap, Non-Overwrite, & Concurrency Security Tests ---
+
+
+def test_ensure_and_load_config_auto_bootstraps_atomically_with_0600(tmp_path: Path) -> None:
+    """Absent config is atomically seeded with mode 0o600 and zero lingering temp files."""
+    cfg_path = tmp_path / "xdg" / "single-agy-model" / "config.json"
+    assert not cfg_path.exists()
+
+    cfg = guard.load_config(env={"XDG_CONFIG_HOME": str(tmp_path / "xdg")})
+    assert cfg.config_path == cfg_path
+    assert cfg.model == "gemini-4-neon"
+    assert cfg.effort == "xhigh"
+    assert cfg.allowed_slug == "gemini-4-neon-xhigh"
+
+    assert cfg_path.is_file()
+    assert not cfg_path.is_symlink()
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+    assert cfg_path.read_bytes() == DEFAULT_SEED_PATH.read_bytes()
+    assert list(cfg_path.parent.iterdir()) == [cfg_path]
+
+
+def test_run_hook_auto_bootstraps_and_enforces_seed_across_all_modes(tmp_path: Path) -> None:
+    """Empty XDG_CONFIG_HOME auto-bootstraps via SessionStart, PreInvocation, and PreToolUse."""
+    # 1. SessionStart bootstraps and emits {}
+    xdg_session = tmp_path / "xdg-session"
+    session_resp = guard.run_hook(
+        "session-start",
+        io.BytesIO(b'{"hookEventName":"SessionStart"}'),
+        env={"XDG_CONFIG_HOME": str(xdg_session)},
+    )
+    assert dict(session_resp) == {}
+    session_cfg = xdg_session / "single-agy-model" / "config.json"
+    assert session_cfg.is_file()
+    assert stat.S_IMODE(session_cfg.stat().st_mode) == 0o600
+
+    # 2. PreInvocation without prior SessionStart bootstraps, allows xhigh, blocks high
+    xdg_pre = tmp_path / "xdg-pre"
+    allow_resp = guard.run_hook(
+        "pre-invocation",
+        io.BytesIO(b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}'),
+        env={"XDG_CONFIG_HOME": str(xdg_pre)},
+    )
+    assert dict(allow_resp) == {}
+    assert (xdg_pre / "single-agy-model" / "config.json").is_file()
+
+    block_resp = guard.run_hook(
+        "pre-invocation",
+        io.BytesIO(b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-high"}'),
+        env={"XDG_CONFIG_HOME": str(xdg_pre)},
+    )
+    _assert_pre_invocation_blocked(block_resp)
+
+    # 3. PreToolUse(^swarm$) without prior SessionStart bootstraps and enforces seed
+    xdg_swarm = tmp_path / "xdg-swarm"
+    swarm_allow = guard.run_hook(
+        "pre-tool-use-swarm",
+        io.BytesIO(
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"action":"add"}}}'
+        ),
+        env={"XDG_CONFIG_HOME": str(xdg_swarm)},
+    )
+    assert swarm_allow == {"decision": "allow"}
+    assert (xdg_swarm / "single-agy-model" / "config.json").is_file()
+
+    swarm_deny = guard.run_hook(
+        "pre-tool-use-swarm",
+        io.BytesIO(
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"swarm","args":{"model":"gemini-4-neon-high"}}}'
+        ),
+        env={"XDG_CONFIG_HOME": str(xdg_swarm)},
+    )
+    _assert_swarm_denied(swarm_deny)
+
+
+def test_deleting_config_reseeds_on_next_invocation(tmp_path: Path) -> None:
+    """Deleting config.json causes the next invocation to re-seed from scripts/default_config."""
+    xdg_dir = tmp_path / "xdg"
+    cfg_path = _write_config(xdg_dir, '{"model": "gemini-4-neon", "effort": "high"}\n')
+    assert guard.load_config(env={"XDG_CONFIG_HOME": str(xdg_dir)}).allowed_slug == (
+        "gemini-4-neon-high"
+    )
+
+    cfg_path.unlink()
+    reseeded = guard.load_config(env={"XDG_CONFIG_HOME": str(xdg_dir)})
+    assert reseeded.allowed_slug == "gemini-4-neon-xhigh"
+    assert cfg_path.is_file()
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+
+
+def test_load_config_does_not_overwrite_broken_symlink(tmp_path: Path) -> None:
+    """Dangling symlink at config.json is NEVER overwritten and fails closed."""
+    cfg_dir = tmp_path / "single-agy-model"
+    cfg_dir.mkdir(parents=True)
+    dangling_target = tmp_path / "does-not-exist.json"
+    link = cfg_dir / "config.json"
+    link.symlink_to(dangling_target)
+
+    with pytest.raises(guard.ConfigError, match="not found"):
+        guard.load_config(config_path=link)
+
+    assert link.is_symlink()
+    assert link.readlink() == dangling_target
+    assert not dangling_target.exists()
+    assert list(cfg_dir.iterdir()) == [link]
+
+
+def test_load_config_refuses_bootstrap_into_symlinked_config_dir(tmp_path: Path) -> None:
+    """Symlink at single-agy-model dir with absent config.json fails closed without writing."""
+    external_dir = tmp_path / "external-target"
+    external_dir.mkdir()
+    xdg_dir = tmp_path / "xdg"
+    xdg_dir.mkdir()
+    sym_cfg_dir = xdg_dir / "single-agy-model"
+    sym_cfg_dir.symlink_to(external_dir)
+
+    with pytest.raises(guard.ConfigError, match="symlinked directory"):
+        guard.load_config(env={"XDG_CONFIG_HOME": str(xdg_dir)})
+
+    assert list(external_dir.iterdir()) == []
+    assert sym_cfg_dir.is_symlink()
+
+
+def test_load_config_allows_existing_config_inside_symlinked_dir(tmp_path: Path) -> None:
+    """Dotfiles directory symlink WITH an existing config.json continues to work read-only."""
+    external_dir = tmp_path / "dotfiles-dir"
+    external_dir.mkdir()
+    (external_dir / "config.json").write_text(
+        '{"model": "gemini-4-neon", "effort": "high"}\n',
+        encoding="utf-8",
+    )
+    xdg_dir = tmp_path / "xdg"
+    xdg_dir.mkdir()
+    (xdg_dir / "single-agy-model").symlink_to(external_dir)
+
+    cfg = guard.load_config(env={"XDG_CONFIG_HOME": str(xdg_dir)})
+    assert cfg.allowed_slug == "gemini-4-neon-high"
+
+
+def test_load_config_rejects_broken_symlink_at_config_dir(tmp_path: Path) -> None:
+    """Broken symlink at single-agy-model dir fails closed cleanly without overwriting."""
+    xdg_dir = tmp_path / "xdg"
+    xdg_dir.mkdir()
+    broken_dir = xdg_dir / "single-agy-model"
+    broken_dir.symlink_to(tmp_path / "missing-dir")
+
+    with pytest.raises(guard.ConfigError, match="Cannot create config directory"):
+        guard.load_config(env={"XDG_CONFIG_HOME": str(xdg_dir)})
+
+    assert broken_dir.is_symlink()
+    assert not (tmp_path / "missing-dir").exists()
+
+
+def test_load_config_rejects_regular_file_at_config_dir(tmp_path: Path) -> None:
+    """Regular file occupying single-agy-model parent path fails closed without clobbering."""
+    xdg_dir = tmp_path / "xdg"
+    xdg_dir.mkdir()
+    blocking_file = xdg_dir / "single-agy-model"
+    blocking_file.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(guard.ConfigError, match="Cannot inspect config path"):
+        guard.load_config(env={"XDG_CONFIG_HOME": str(xdg_dir)})
+
+    assert blocking_file.read_text(encoding="utf-8") == "not a directory"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses chmod read-only directory checks")
+def test_load_config_fails_closed_on_read_only_xdg_dir(tmp_path: Path) -> None:
+    """Unwritable XDG_CONFIG_HOME and unwritable single-agy-model dir both fail closed."""
+    ro_xdg = tmp_path / "ro-xdg"
+    ro_xdg.mkdir()
+    ro_xdg.chmod(0o500)
+    try:
+        with pytest.raises(guard.ConfigError, match="Cannot create config directory"):
+            guard.load_config(env={"XDG_CONFIG_HOME": str(ro_xdg)})
+    finally:
+        ro_xdg.chmod(0o700)
+
+    ro_parent = tmp_path / "ro-parent" / "single-agy-model"
+    ro_parent.mkdir(parents=True)
+    ro_parent.chmod(0o500)
+    try:
+        with pytest.raises(guard.ConfigError, match="Cannot create temporary bootstrap file"):
+            guard.load_config(env={"XDG_CONFIG_HOME": str(tmp_path / "ro-parent")})
+    finally:
+        ro_parent.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    ("seed_content", "expected_fragment"),
+    [
+        (None, "not found"),
+        (b"{bad json", "not valid JSON"),
+        (b'{"model": "gemini-4-neon-xhigh", "effort": "xhigh"}', "already ends with '-xhigh'"),
+        (b'{"model": "gemini-4-neon", "effort": "xhigh", "extra": 1}', "unknown key"),
+    ],
+)
+def test_load_config_fails_closed_on_missing_or_corrupt_bundled_seed(
+    tmp_path: Path,
+    seed_content: bytes | None,
+    expected_fragment: str,
+) -> None:
+    """Missing or invalid bundled seed fails closed before creating user config dir."""
+    bad_seed = tmp_path / "bad_default_config.json"
+    if seed_content is not None:
+        bad_seed.write_bytes(seed_content)
+
+    xdg_dir = tmp_path / "xdg"
+    with pytest.raises(guard.ConfigError, match=expected_fragment) as exc_info:
+        guard.load_config(
+            env={"XDG_CONFIG_HOME": str(xdg_dir)},
+            default_config_path=bad_seed,
+        )
+    msg = str(exc_info.value)
+    assert "Cannot bootstrap config from bundled default" in msg
+    assert '"model": "<model-slug>"' in msg
+    assert not (xdg_dir / "single-agy-model").exists()
+
+
+@pytest.mark.parametrize("err_code", [errno.EPERM, errno.ENOTSUP, errno.ENOSYS])
+def test_ensure_config_fails_closed_and_cleans_tmp_when_os_link_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    err_code: int,
+) -> None:
+    """If os.link raises EPERM/ENOTSUP/ENOSYS, fail closed cleanly with zero lingering .tmp."""
+    xdg_dir = tmp_path / "xdg"
+
+    def _fail_link(
+        src: object,
+        dst: object,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        del src, dst, src_dir_fd, dst_dir_fd
+        raise OSError(err_code, os.strerror(err_code))
+
+    monkeypatch.setattr(os, "link", _fail_link)
+
+    with pytest.raises(guard.ConfigError, match="refusing to overwrite"):
+        guard.load_config(env={"XDG_CONFIG_HOME": str(xdg_dir)})
+
+    cfg_dir = xdg_dir / "single-agy-model"
+    assert cfg_dir.is_dir()
+    assert list(cfg_dir.iterdir()) == []
+
+
+def test_ensure_config_wraps_tmp_close_os_error_and_cleans_tmp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Delayed os.close OSError on temp file raises ConfigError with zero lingering .tmp files."""
+    xdg_dir = tmp_path / "xdg"
+    real_open = os.open
+    real_close = os.close
+    tmp_fds: set[int] = set()
+    tmp_close_calls = 0
+
+    def _tracking_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if dir_fd is not None and (flags & os.O_CREAT):
+            tmp_fds.add(fd)
+        return fd
+
+    def _failing_close(fd: int) -> None:
+        nonlocal tmp_close_calls
+        real_close(fd)
+        if fd in tmp_fds:
+            tmp_fds.remove(fd)
+            tmp_close_calls += 1
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, "open", _tracking_open)
+    monkeypatch.setattr(os, "close", _failing_close)
+
+    with pytest.raises(
+        guard.ConfigError,
+        match="Cannot finalize temporary bootstrap config",
+    ) as exc_info:
+        guard.load_config(env={"XDG_CONFIG_HOME": str(xdg_dir)})
+
+    assert tmp_close_calls == 1
+    assert '"model": "<model-slug>"' in str(exc_info.value)
+    cfg_dir = xdg_dir / "single-agy-model"
+    assert cfg_dir.is_dir()
+    assert list(cfg_dir.iterdir()) == []
+
+
+def test_ensure_config_preserves_write_error_if_cleanup_close_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OSError during unwind os.close does not mask the primary write ConfigError."""
+    xdg_dir = tmp_path / "xdg"
+    real_open = os.open
+    real_close = os.close
+    tmp_fds: set[int] = set()
+
+    def _tracking_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if dir_fd is not None and (flags & os.O_CREAT):
+            tmp_fds.add(fd)
+        return fd
+
+    def _failing_write(fd: int, data: object) -> int:
+        del fd, data
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    def _failing_close(fd: int) -> None:
+        real_close(fd)
+        if fd in tmp_fds:
+            tmp_fds.remove(fd)
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, "open", _tracking_open)
+    monkeypatch.setattr(os, "write", _failing_write)
+    monkeypatch.setattr(os, "close", _failing_close)
+
+    with pytest.raises(guard.ConfigError, match="Cannot write temporary bootstrap config"):
+        guard.load_config(env={"XDG_CONFIG_HOME": str(xdg_dir)})
+
+    cfg_dir = xdg_dir / "single-agy-model"
+    assert cfg_dir.is_dir()
+    assert list(cfg_dir.iterdir()) == []
+
+
+def test_concurrent_thread_bootstrap_race_succeeds_without_lingering_tmp_files(
+    tmp_path: Path,
+) -> None:
+    """Concurrent multi-thread bootstrap calls all succeed with 0o600 and zero .tmp leftovers."""
+    xdg_dir = tmp_path / "xdg-threads"
+    env = {"XDG_CONFIG_HOME": str(xdg_dir)}
+
+    def _worker(_idx: int) -> str:
+        return guard.load_config(env=env).allowed_slug
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(_worker, range(12)))
+
+    assert results == ["gemini-4-neon-xhigh"] * 12
+    cfg_path = xdg_dir / "single-agy-model" / "config.json"
+    assert cfg_path.is_file()
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+    assert list(cfg_path.parent.iterdir()) == [cfg_path]
+
+
+def test_concurrent_subprocess_bootstrap_race_succeeds_without_lingering_tmp_files(
+    tmp_path: Path,
+) -> None:
+    """Concurrent multi-process hook invocations all succeed cleanly with zero .tmp leftovers."""
+    xdg_dir = tmp_path / "xdg-procs"
+    env = dict(os.environ)
+    env["XDG_CONFIG_HOME"] = str(xdg_dir)
+
+    def _spawn(_idx: int) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [sys.executable, "-I", str(GUARD_SCRIPT_PATH), "pre-invocation"],
+            input=b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        procs = list(pool.map(_spawn, range(8)))
+
+    for proc in procs:
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+        assert json.loads(proc.stdout.decode("utf-8")) == {}
+
+    cfg_path = xdg_dir / "single-agy-model" / "config.json"
+    assert cfg_path.is_file()
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+    assert list(cfg_path.parent.iterdir()) == [cfg_path]
 
 
 # --- SSOT Config Parsing & File-Handling Tests ---
@@ -202,10 +622,10 @@ def test_load_config_valid_models_and_efforts(
 
 
 def test_load_config_follows_symlink_to_regular_file(tmp_path: Path) -> None:
-    """Symlinks pointing to a regular config file (dotfiles managers) are supported."""
+    """Symlinks pointing to a regular config file (dotfiles managers) are supported untouched."""
     real_file = tmp_path / "dotfiles" / "single-agy-model.json"
     real_file.parent.mkdir(parents=True)
-    real_file.write_text('{"model": "gemini-4-neon", "effort": "xhigh"}\n', encoding="utf-8")
+    real_file.write_text('{"model": "gemini-4-neon", "effort": "high"}\n', encoding="utf-8")
 
     link_dir = tmp_path / "xdg" / "single-agy-model"
     link_dir.mkdir(parents=True)
@@ -213,58 +633,53 @@ def test_load_config_follows_symlink_to_regular_file(tmp_path: Path) -> None:
     link_path.symlink_to(real_file)
 
     cfg = guard.load_config(env={"XDG_CONFIG_HOME": str(tmp_path / "xdg")})
-    assert cfg.allowed_slug == "gemini-4-neon-xhigh"
+    assert cfg.allowed_slug == "gemini-4-neon-high"
+    assert link_path.is_symlink()
+    assert real_file.read_text(encoding="utf-8") == '{"model": "gemini-4-neon", "effort": "high"}\n'
 
 
-def test_load_config_missing_file_fails_closed_with_actionable_snippet(tmp_path: Path) -> None:
-    """Missing config raises ConfigError naming the resolved path and 4-line JSON snippet."""
+def test_read_config_bytes_missing_file_fails_closed_with_actionable_snippet(
+    tmp_path: Path,
+) -> None:
+    """Direct read_config_bytes on missing file raises ConfigError with path and 4-line snippet."""
     missing = tmp_path / "single-agy-model" / "config.json"
     with pytest.raises(guard.ConfigError) as exc_info:
-        guard.load_config(config_path=missing)
+        guard.read_config_bytes(missing)
     msg = str(exc_info.value)
     assert str(missing) in msg
     assert '"model": "<model-slug>"' in msg
     assert '"effort": "<effort-or-null>"' in msg
 
 
-def test_load_config_rejects_broken_symlink(tmp_path: Path) -> None:
-    """Dangling symlink fails closed with ConfigError."""
-    cfg_dir = tmp_path / "single-agy-model"
-    cfg_dir.mkdir(parents=True)
-    link = cfg_dir / "config.json"
-    link.symlink_to(tmp_path / "does-not-exist.json")
-    with pytest.raises(guard.ConfigError, match="not found"):
-        guard.load_config(config_path=link)
-
-
-def test_load_config_rejects_directory_at_config_path(tmp_path: Path) -> None:
-    """Directory placed at config.json fails closed as non-regular file."""
+def test_load_config_rejects_directory_at_config_path_without_overwriting(tmp_path: Path) -> None:
+    """Directory placed at config.json fails closed as non-regular file and remains intact."""
     dir_as_config = tmp_path / "single-agy-model" / "config.json"
     dir_as_config.mkdir(parents=True)
     with pytest.raises(guard.ConfigError, match=r"not a regular file|Is a directory"):
         guard.load_config(config_path=dir_as_config)
+    assert dir_as_config.is_dir()
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="mkfifo not available on this platform")
-def test_load_config_rejects_fifo_without_blocking(tmp_path: Path) -> None:
-    """FIFO (named pipe) at config.json is rejected immediately without hanging."""
+def test_load_config_rejects_fifo_without_blocking_or_overwriting(tmp_path: Path) -> None:
+    """FIFO (named pipe) at config.json is rejected immediately without hanging or overwriting."""
     cfg_dir = tmp_path / "single-agy-model"
     cfg_dir.mkdir(parents=True)
     fifo_path = cfg_dir / "config.json"
     os.mkfifo(fifo_path)
     with pytest.raises(guard.ConfigError, match="not a regular file"):
         guard.load_config(config_path=fifo_path)
+    assert stat.S_ISFIFO(fifo_path.lstat().st_mode)
 
 
-def test_load_config_rejects_oversized_file(tmp_path: Path) -> None:
-    """Config files larger than 64 KiB fail closed cleanly."""
+def test_load_config_rejects_oversized_file_without_overwriting(tmp_path: Path) -> None:
+    """Config files larger than 64 KiB fail closed cleanly without overwriting."""
     padding = "a" * (guard.MAX_CONFIG_BYTES + 10)
-    cfg_path = _write_config(
-        tmp_path,
-        f'{{"model": "{padding}", "effort": "xhigh"}}',
-    )
+    raw = f'{{"model": "{padding}", "effort": "xhigh"}}'
+    cfg_path = _write_config(tmp_path, raw)
     with pytest.raises(guard.ConfigError, match="limit"):
         guard.load_config(config_path=cfg_path)
+    assert cfg_path.read_text(encoding="utf-8") == raw
 
 
 @pytest.mark.parametrize(
@@ -299,12 +714,12 @@ def test_load_config_rejects_oversized_file(tmp_path: Path) -> None:
         (b'{"model":"gemini-4-neon-xhigh","effort":"xhigh"}', "already ends with '-xhigh'"),
     ],
 )
-def test_load_config_rejects_invalid_configs(
+def test_load_config_rejects_invalid_configs_without_overwriting(
     tmp_path: Path,
     raw_config: bytes,
     expected_fragment: str,
 ) -> None:
-    """Every schema, encoding, duplicate-key, and double-effort violation fails closed."""
+    """Every schema, encoding, duplicate-key, and double-effort violation fails closed untouched."""
     cfg_path = _write_config(tmp_path, raw_config)
     with pytest.raises(guard.ConfigError) as exc_info:
         guard.load_config(config_path=cfg_path)
@@ -312,6 +727,64 @@ def test_load_config_rejects_invalid_configs(
     assert expected_fragment in msg
     assert str(cfg_path) in msg
     assert '"model": "<model-slug>"' in msg
+    assert cfg_path.read_bytes() == raw_config
+
+
+# --- SessionStart Evaluation Tests ---
+
+
+def test_session_start_allows_valid_payloads() -> None:
+    """Valid SessionStart payload returns empty dict with zero injected clutter."""
+    payload: dict[str, object] = {
+        "hookEventName": "SessionStart",
+        "conversationId": "conv-123",
+        "modelName": "auto",
+    }
+    assert guard.evaluate_session_start(payload) == {}
+    assert guard.evaluate_session_start({}) == {}
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        None,
+        [],
+        "SessionStart",
+        42,
+        {"hookEventName": "PreInvocation"},
+        {"hookEventName": "PreToolUse"},
+        {"hookEventName": ""},
+        {"hookEventName": None},
+        {"hookEventName": 123},
+    ],
+)
+def test_session_start_rejects_malformed_or_wrong_event_payloads(bad_payload: object) -> None:
+    """Non-object or mismatched hookEventName SessionStart payloads fail closed."""
+    resp = guard.evaluate_session_start(bad_payload)
+    _assert_session_start_error(resp)
+
+
+def test_run_hook_session_start_fails_closed_on_invalid_config_or_bad_event(
+    tmp_path: Path,
+) -> None:
+    """SessionStart reports errorMessage on malformed config and skips bootstrap on bad event."""
+    bad_cfg = _write_config(tmp_path / "bad", '{"model": "gemini-4-neon-xhigh", "effort": "xhigh"}')
+    resp = guard.run_hook(
+        "session-start",
+        io.BytesIO(b'{"hookEventName":"SessionStart"}'),
+        config_path=bad_cfg,
+    )
+    msg = _assert_session_start_error(resp)
+    assert "already ends with '-xhigh'" in msg
+
+    fresh_xdg = tmp_path / "wrong-event"
+    wrong_event_resp = guard.run_hook(
+        "session-start",
+        io.BytesIO(b'{"hookEventName":"PreInvocation"}'),
+        env={"XDG_CONFIG_HOME": str(fresh_xdg)},
+    )
+    _assert_session_start_error(wrong_event_resp)
+    assert not (fresh_xdg / "single-agy-model" / "config.json").exists()
 
 
 # --- PreInvocation Evaluation Tests ---
@@ -545,22 +1018,33 @@ def test_pre_tool_use_swarm_denies_malformed_or_unexpected_tool(bad_payload: obj
     _assert_swarm_denied(resp)
 
 
-# --- Live Config Reload & Missing-Config Fail-Closed Integration Tests ---
+# --- Live Config Reload & Fail-Closed Integration Tests ---
 
 
-def test_run_hook_fails_closed_when_config_missing_even_for_omitted_swarm_model(
+def test_run_hook_fails_closed_when_config_is_broken_symlink_even_for_omitted_swarm_model(
     tmp_path: Path,
 ) -> None:
-    """Missing config blocks PreInvocation AND denies swarm even when args.model is omitted."""
-    missing = tmp_path / "single-agy-model" / "config.json"
+    """Broken symlink blocks PreInvocation, SessionStart, and swarm without overwriting."""
+    cfg_dir = tmp_path / "single-agy-model"
+    cfg_dir.mkdir(parents=True)
+    broken = cfg_dir / "config.json"
+    broken.symlink_to(tmp_path / "missing-target.json")
+
+    session = guard.run_hook(
+        "session-start",
+        io.BytesIO(b'{"hookEventName":"SessionStart"}'),
+        config_path=broken,
+    )
+    session_msg = _assert_session_start_error(session)
+    assert str(broken) in session_msg
 
     pre_inv = guard.run_hook(
         "pre-invocation",
         io.BytesIO(b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}'),
-        config_path=missing,
+        config_path=broken,
     )
     msg = _assert_pre_invocation_blocked(pre_inv)
-    assert str(missing) in msg
+    assert str(broken) in msg
     assert '"model": "<model-slug>"' in msg
 
     pre_tool = guard.run_hook(
@@ -568,51 +1052,68 @@ def test_run_hook_fails_closed_when_config_missing_even_for_omitted_swarm_model(
         io.BytesIO(
             b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"action":"add"}}}'
         ),
-        config_path=missing,
+        config_path=broken,
     )
     reason = _assert_swarm_denied(pre_tool)
-    assert str(missing) in reason
+    assert str(broken) in reason
     assert '"model": "<model-slug>"' in reason
+    assert broken.is_symlink()
 
 
-def test_run_hook_reflects_live_config_edits_immediately(tmp_path: Path) -> None:
-    """Editing config.json changes allowed/blocked decisions on the next invocation."""
-    cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
+def test_run_hook_reflects_live_config_edits_immediately_after_auto_bootstrap(
+    tmp_path: Path,
+) -> None:
+    """Editing an auto-bootstrapped config.json takes effect immediately and is never reset."""
+    xdg_dir = tmp_path / "xdg"
+    env = {"XDG_CONFIG_HOME": str(xdg_dir)}
+    cfg_path = xdg_dir / "single-agy-model" / "config.json"
 
     assert (
         guard.run_hook(
             "pre-invocation",
             io.BytesIO(b'{"modelName":"gemini-4-neon-xhigh"}'),
-            config_path=cfg_path,
+            env=env,
         )
         == {}
     )
+    assert cfg_path.is_file()
     _assert_pre_invocation_blocked(
         guard.run_hook(
             "pre-invocation",
             io.BytesIO(b'{"modelName":"gemini-4-neon-high"}'),
-            config_path=cfg_path,
+            env=env,
         )
     )
 
     # Update SSOT config in-place to high effort
-    cfg_path.write_text('{"model": "gemini-4-neon", "effort": "high"}\n', encoding="utf-8")
+    edited = '{"model": "gemini-4-neon", "effort": "high"}\n'
+    cfg_path.write_text(edited, encoding="utf-8")
 
+    # SessionStart and PreInvocation must honor the edit and never reset it back to xhigh
+    assert (
+        guard.run_hook(
+            "session-start",
+            io.BytesIO(b'{"hookEventName":"SessionStart"}'),
+            env=env,
+        )
+        == {}
+    )
     _assert_pre_invocation_blocked(
         guard.run_hook(
             "pre-invocation",
             io.BytesIO(b'{"modelName":"gemini-4-neon-xhigh"}'),
-            config_path=cfg_path,
+            env=env,
         )
     )
     assert (
         guard.run_hook(
             "pre-invocation",
             io.BytesIO(b'{"modelName":"gemini-4-neon-high"}'),
-            config_path=cfg_path,
+            env=env,
         )
         == {}
     )
+    assert cfg_path.read_text(encoding="utf-8") == edited
 
 
 # --- Binary Stdin Hardening & CLI Validation Tests ---
@@ -645,6 +1146,9 @@ def test_run_hook_fails_closed_on_malformed_binary_stdin(
     """Malformed, empty, non-UTF8, duplicate-key, or non-object stdin fails closed."""
     cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
 
+    session = guard.run_hook("session-start", io.BytesIO(raw_stdin), config_path=cfg_path)
+    _assert_session_start_error(session)
+
     pre_inv = guard.run_hook("pre-invocation", io.BytesIO(raw_stdin), config_path=cfg_path)
     _assert_pre_invocation_blocked(pre_inv)
 
@@ -656,6 +1160,14 @@ def test_run_hook_fails_closed_on_oversized_stdin(tmp_path: Path) -> None:
     """Stdin payloads exceeding max_stdin_bytes fail closed."""
     cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
     oversized = b'{"modelName":"gemini-4-neon-xhigh","pad":"' + (b"x" * 256) + b'"}'
+
+    session = guard.run_hook(
+        "session-start",
+        io.BytesIO(oversized),
+        config_path=cfg_path,
+        max_stdin_bytes=64,
+    )
+    assert "64-byte limit" in _assert_session_start_error(session)
 
     pre_inv = guard.run_hook(
         "pre-invocation",
@@ -717,6 +1229,9 @@ def test_run_hook_fails_closed_on_stream_os_error(tmp_path: Path) -> None:
     """Unexpected I/O failures while reading stdin fail closed cleanly."""
     cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
 
+    session = guard.run_hook("session-start", _FailingBinaryStream(), config_path=cfg_path)
+    _assert_session_start_error(session)
+
     pre_inv = guard.run_hook("pre-invocation", _FailingBinaryStream(), config_path=cfg_path)
     _assert_pre_invocation_blocked(pre_inv)
 
@@ -748,11 +1263,26 @@ def test_main_rejects_invalid_cli_args(tmp_path: Path, argv: list[str]) -> None:
     assert rc == 2
     assert stdout.getvalue() == ""
     assert "Usage:" in stderr.getvalue()
+    assert "session-start" in stderr.getvalue()
 
 
 def test_main_emits_valid_json_with_exit_zero(tmp_path: Path) -> None:
     """Valid CLI invocations write single-line ASCII JSON and exit 0."""
-    cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
+    cfg_path = tmp_path / "single-agy-model" / "config.json"
+
+    stdout_session = io.StringIO()
+    stderr_session = io.StringIO()
+    rc_session = guard.main(
+        argv=["model_guard.py", "session-start"],
+        stdin_stream=io.BytesIO(b'{"hookEventName":"SessionStart"}'),
+        stdout_stream=stdout_session,
+        stderr_stream=stderr_session,
+        config_path=cfg_path,
+    )
+    assert rc_session == 0
+    assert stderr_session.getvalue() == ""
+    assert json.loads(stdout_session.getvalue()) == {}
+    assert cfg_path.is_file()
 
     stdout_ok = io.StringIO()
     stderr_ok = io.StringIO()
