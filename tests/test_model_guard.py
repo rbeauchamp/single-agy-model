@@ -492,7 +492,7 @@ def test_ensure_config_wraps_tmp_close_os_error_and_cleans_tmp(
     def _tracking_open(
         path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -538,7 +538,7 @@ def test_ensure_config_preserves_write_error_if_cleanup_close_fails(
     def _tracking_open(
         path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
