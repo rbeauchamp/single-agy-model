@@ -60,10 +60,15 @@ EXPECTED_SESSION_START_EVENT: Final[str] = "SessionStart"
 EXPECTED_PRE_INVOCATION_EVENT: Final[str] = "PreInvocation"
 EXPECTED_PRE_TOOL_USE_EVENT: Final[str] = "PreToolUse"
 EXPECTED_SWARM_TOOL_NAME: Final[str] = "swarm"
+EXPECTED_INVOKE_SUBAGENT_TOOL_NAME: Final[str] = "invoke_subagent"
+
+SUBAGENT_INHERIT_MODEL: Final[str] = "inherit"
+COERCIBLE_SUBAGENT_TIERS: Final[frozenset[str]] = frozenset({"flash", "flash_lite", "pro"})
 
 CMD_SESSION_START: Final = "session-start"
 CMD_PRE_INVOCATION: Final = "pre-invocation"
 CMD_PRE_TOOL_USE_SWARM: Final = "pre-tool-use-swarm"
+CMD_PRE_TOOL_USE_INVOKE_SUBAGENT: Final = "pre-tool-use-invoke-subagent"
 
 MAX_CONFIG_BYTES: Final[int] = 64 * 1024
 MAX_STDIN_BYTES: Final[int] = 16 * 1024 * 1024
@@ -78,7 +83,12 @@ TEMP_FILE_MAX_ATTEMPTS: Final[int] = 5
 
 CONFIG_SNIPPET: Final[str] = '{\n  "model": "<model-slug>",\n  "effort": "<effort-or-null>"\n}'
 
-HookMode = Literal["session-start", "pre-invocation", "pre-tool-use-swarm"]
+HookMode = Literal[
+    "session-start",
+    "pre-invocation",
+    "pre-tool-use-swarm",
+    "pre-tool-use-invoke-subagent",
+]
 
 
 @dataclass(frozen=True)
@@ -130,6 +140,13 @@ class PreToolUseAllowResponse(TypedDict):
     decision: Literal["allow"]
 
 
+class PreToolUseOverwriteAllowResponse(TypedDict):
+    """PreToolUse response permitting execution while coercing tool arguments."""
+
+    decision: Literal["allow"]
+    overwrite: dict[str, object]
+
+
 class PreToolUseDenyResponse(TypedDict):
     """PreToolUse response blocking the matched tool execution."""
 
@@ -143,6 +160,7 @@ HookResponse = Union[
     PreInvocationAllowResponse,
     PreInvocationBlockResponse,
     PreToolUseAllowResponse,
+    PreToolUseOverwriteAllowResponse,
     PreToolUseDenyResponse,
 ]
 
@@ -861,8 +879,11 @@ def evaluate_pre_invocation(
     return {}
 
 
-def _extract_swarm_args(payload: object) -> tuple[dict[str, object] | None, str | None]:
-    """Validate PreToolUse envelope and return ``(swarm_args, error_detail)``."""
+def _extract_pre_tool_use_args(
+    payload: object,
+    expected_tool_name: str,
+) -> tuple[dict[str, object] | None, str | None]:
+    """Validate PreToolUse envelope and return ``(tool_args, error_detail)``."""
     data = _narrow_str_dict(payload)
     if data is None:
         return None, "Invalid PreToolUse payload: expected a JSON object."
@@ -876,16 +897,16 @@ def _extract_swarm_args(payload: object) -> tuple[dict[str, object] | None, str 
         return None, "Missing or invalid 'toolCall' object."
 
     tool_name = tool_call.get("name")
-    if not isinstance(tool_name, str) or tool_name != EXPECTED_SWARM_TOOL_NAME:
+    if not isinstance(tool_name, str) or tool_name != expected_tool_name:
         detail = (
             f"Unexpected toolCall.name {_format_value_for_message(tool_name)}; "
-            f"expected '{EXPECTED_SWARM_TOOL_NAME}'."
+            f"expected '{expected_tool_name}'."
         )
         return None, detail
 
     tool_args = _narrow_str_dict(tool_call.get("args"))
     if tool_args is None:
-        return None, "Missing or invalid 'toolCall.args' object for swarm."
+        return None, f"Missing or invalid 'toolCall.args' object for {expected_tool_name}."
 
     return tool_args, None
 
@@ -895,7 +916,7 @@ def evaluate_pre_tool_use_swarm(
     allowed_slug: str,
 ) -> PreToolUseAllowResponse | PreToolUseDenyResponse:
     """Evaluate a ``PreToolUse`` payload for ``swarm`` against the configured model slug."""
-    tool_args, envelope_error = _extract_swarm_args(payload)
+    tool_args, envelope_error = _extract_pre_tool_use_args(payload, EXPECTED_SWARM_TOOL_NAME)
     if envelope_error is not None or tool_args is None:
         detail = envelope_error or "Invalid PreToolUse payload."
         return _deny_swarm(
@@ -920,6 +941,115 @@ def evaluate_pre_tool_use_swarm(
             f"Only '{allowed_slug}' or an inherited model (omitted/empty) is permitted."
         )
 
+    return {"decision": "allow"}
+
+
+def _inspect_subagent_model_spec(
+    spec: dict[str, object],
+    allowed_slug: str,
+) -> tuple[bool, str | None]:
+    """Validate a subagent spec and return ``(needs_inherit_overwrite, error_detail)``."""
+    if "model" in spec:
+        lower_model = spec["model"]
+        if lower_model is not None and (
+            not isinstance(lower_model, str) or lower_model not in {"", SUBAGENT_INHERIT_MODEL}
+        ):
+            msg = (
+                f"Unexpected subagent 'model' argument "
+                f"({_format_value_for_message(lower_model)}). "
+                f"Use Model='{SUBAGENT_INHERIT_MODEL}' to inherit '{allowed_slug}'."
+            )
+            return False, msg
+
+    if "Model" not in spec or spec["Model"] is None or spec["Model"] == "":
+        return True, None
+
+    requested = spec["Model"]
+    if not isinstance(requested, str):
+        msg = (
+            f"Invalid non-string subagent 'Model' argument "
+            f"({_format_value_for_message(requested)}). "
+            f"Only '{SUBAGENT_INHERIT_MODEL}' is permitted to inherit '{allowed_slug}'."
+        )
+        return False, msg
+
+    if requested == SUBAGENT_INHERIT_MODEL:
+        return False, None
+
+    if requested in COERCIBLE_SUBAGENT_TIERS:
+        return True, None
+
+    msg = (
+        f"Subagent Model {_format_value_for_message(requested)} is not permitted. "
+        f"Only '{SUBAGENT_INHERIT_MODEL}' is permitted to inherit '{allowed_slug}'."
+    )
+    return False, msg
+
+
+def _evaluate_subagents_batch(
+    raw_subagents: object,
+    allowed_slug: str,
+) -> PreToolUseAllowResponse | PreToolUseOverwriteAllowResponse | PreToolUseDenyResponse:
+    """Validate and coerce a batched ``Subagents`` list to ``Model='inherit'``."""
+    if not isinstance(raw_subagents, list):
+        return _deny_swarm(
+            f"Invalid 'Subagents' argument ({_format_value_for_message(raw_subagents)}): "
+            f"expected a list of subagent specs inheriting '{allowed_slug}'."
+        )
+
+    updated_specs: list[object] = []
+    any_modified = False
+    for raw_item in cast("list[object]", raw_subagents):
+        spec = _narrow_str_dict(raw_item)
+        if spec is None:
+            return _deny_swarm(
+                f"Invalid entry in 'Subagents' ({_format_value_for_message(raw_item)}): "
+                f"expected a JSON object inheriting '{allowed_slug}'."
+            )
+        needs_overwrite, error_detail = _inspect_subagent_model_spec(spec, allowed_slug)
+        if error_detail is not None:
+            return _deny_swarm(error_detail)
+        if needs_overwrite:
+            coerced = dict(spec)
+            coerced["Model"] = SUBAGENT_INHERIT_MODEL
+            updated_specs.append(coerced)
+            any_modified = True
+        else:
+            updated_specs.append(spec)
+
+    if any_modified:
+        return {"decision": "allow", "overwrite": {"Subagents": updated_specs}}
+    return {"decision": "allow"}
+
+
+def evaluate_pre_tool_use_invoke_subagent(
+    payload: object,
+    allowed_slug: str,
+) -> PreToolUseAllowResponse | PreToolUseOverwriteAllowResponse | PreToolUseDenyResponse:
+    """Evaluate a ``PreToolUse`` payload for ``invoke_subagent``, enforcing ``Model='inherit'``."""
+    tool_args, envelope_error = _extract_pre_tool_use_args(
+        payload,
+        EXPECTED_INVOKE_SUBAGENT_TOOL_NAME,
+    )
+    if envelope_error is not None or tool_args is None:
+        detail = envelope_error or "Invalid PreToolUse payload."
+        return _deny_swarm(
+            f"{detail} Subagents must use Model='{SUBAGENT_INHERIT_MODEL}' "
+            f"to inherit '{allowed_slug}'."
+        )
+
+    if "Subagents" in tool_args:
+        if "Model" in tool_args or "model" in tool_args:
+            _, top_error = _inspect_subagent_model_spec(tool_args, allowed_slug)
+            if top_error is not None:
+                return _deny_swarm(top_error)
+        return _evaluate_subagents_batch(tool_args["Subagents"], allowed_slug)
+
+    needs_overwrite, error_detail = _inspect_subagent_model_spec(tool_args, allowed_slug)
+    if error_detail is not None:
+        return _deny_swarm(error_detail)
+    if needs_overwrite:
+        return {"decision": "allow", "overwrite": {"Model": SUBAGENT_INHERIT_MODEL}}
     return {"decision": "allow"}
 
 
@@ -948,7 +1078,31 @@ def parse_mode(argv: Sequence[str]) -> HookMode | None:
         return CMD_PRE_INVOCATION
     if subcommand == CMD_PRE_TOOL_USE_SWARM:
         return CMD_PRE_TOOL_USE_SWARM
+    if subcommand == CMD_PRE_TOOL_USE_INVOKE_SUBAGENT:
+        return CMD_PRE_TOOL_USE_INVOKE_SUBAGENT
     return None
+
+
+def _dispatch_hook(
+    mode: HookMode,
+    payload: dict[str, object],
+    *,
+    config_path: Path | None,
+    env: Mapping[str, str] | None,
+) -> HookResponse:
+    """Dispatch a validated stdin payload to the handler for ``mode``."""
+    if mode == CMD_SESSION_START:
+        session_check = evaluate_session_start(payload)
+        if "injectSteps" in session_check:
+            return session_check
+        load_config(config_path=config_path, env=env)
+        return {}
+    config = load_config(config_path=config_path, env=env)
+    if mode == CMD_PRE_INVOCATION:
+        return evaluate_pre_invocation(payload, config.allowed_slug)
+    if mode == CMD_PRE_TOOL_USE_SWARM:
+        return evaluate_pre_tool_use_swarm(payload, config.allowed_slug)
+    return evaluate_pre_tool_use_invoke_subagent(payload, config.allowed_slug)
 
 
 @overload
@@ -986,6 +1140,17 @@ def run_hook(
 
 @overload
 def run_hook(
+    mode: Literal["pre-tool-use-invoke-subagent"],
+    stdin_stream: BinaryIO,
+    *,
+    config_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    max_stdin_bytes: int = MAX_STDIN_BYTES,
+) -> PreToolUseAllowResponse | PreToolUseOverwriteAllowResponse | PreToolUseDenyResponse: ...
+
+
+@overload
+def run_hook(
     mode: HookMode,
     stdin_stream: BinaryIO,
     *,
@@ -1006,16 +1171,7 @@ def run_hook(
     """Execute the guard for ``mode`` on ``stdin_stream``, always failing closed on error."""
     try:
         payload = read_stdin_payload(stdin_stream, max_bytes=max_stdin_bytes)
-        if mode == CMD_SESSION_START:
-            session_check = evaluate_session_start(payload)
-            if "injectSteps" in session_check:
-                return session_check
-            load_config(config_path=config_path, env=env)
-            return {}
-        config = load_config(config_path=config_path, env=env)
-        if mode == CMD_PRE_INVOCATION:
-            return evaluate_pre_invocation(payload, config.allowed_slug)
-        return evaluate_pre_tool_use_swarm(payload, config.allowed_slug)
+        return _dispatch_hook(mode, payload, config_path=config_path, env=env)
     except (PayloadError, ConfigError) as exc:
         return _fail_hook(mode, str(exc))
     except Exception:  # noqa: BLE001 — fail closed on any unexpected I/O or runtime error
@@ -1039,7 +1195,8 @@ def main(
     mode = parse_mode(effective_argv)
     if mode is None:
         effective_stderr.write(
-            "Usage: model_guard.py <session-start|pre-invocation|pre-tool-use-swarm>\n"
+            "Usage: model_guard.py "
+            "<session-start|pre-invocation|pre-tool-use-swarm|pre-tool-use-invoke-subagent>\n"
         )
         effective_stderr.flush()
         return 2

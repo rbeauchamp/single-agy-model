@@ -24,6 +24,8 @@ check:
 		test -f "$$tmpdir/session/single-agy-model/config.json"; \
 		printf '{"modelName":"gemini-4-neon-xhigh"}' | XDG_CONFIG_HOME="$$tmpdir/session" "$(PYTHON39)" -I ./scripts/model_guard.py pre-invocation | grep -qx '{}'; \
 		printf '{"modelName":"gemini-4-neon-high"}' | XDG_CONFIG_HOME="$$tmpdir/session" "$(PYTHON39)" -I ./scripts/model_guard.py pre-invocation | grep -q '"terminationBehavior":"terminate"'; \
+		printf '{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent","args":{"TypeName":"browser","Model":"flash"}}}' | XDG_CONFIG_HOME="$$tmpdir/session" "$(PYTHON39)" -I ./scripts/model_guard.py pre-tool-use-invoke-subagent | grep -qx '{"decision":"allow","overwrite":{"Model":"inherit"}}'; \
+		printf '{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent","args":{"TypeName":"browser","Model":"inherit"}}}' | XDG_CONFIG_HOME="$$tmpdir/session" "$(PYTHON39)" -I ./scripts/model_guard.py pre-tool-use-invoke-subagent | grep -qx '{"decision":"allow"}'; \
 		printf '{"modelName":"gemini-4-neon-xhigh"}' | XDG_CONFIG_HOME="$$tmpdir/direct" "$(PYTHON39)" -I ./scripts/model_guard.py pre-invocation | grep -qx '{}'; \
 		test -f "$$tmpdir/direct/single-agy-model/config.json"; \
 		mkdir -p "$$tmpdir/broken/single-agy-model"; \

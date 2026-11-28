@@ -96,8 +96,8 @@ def _load_json_dict(path: Path) -> dict[str, object]:
     return _as_str_dict(raw)
 
 
-def _extract_hook_commands() -> tuple[str, str, str, str]:
-    """Extract (session_start_cmd, pre_inv_cmd, matcher, pre_tool_cmd) from hooks.json."""
+def _extract_hook_commands() -> tuple[str, str, dict[str, str]]:
+    """Extract (session_start_cmd, pre_inv_cmd, pre_tool_cmds_by_matcher) from hooks.json."""
     hooks = _load_json_dict(HOOKS_JSON_PATH)
     assert list(hooks.keys()) == ["single-agy-model-guard"]
     group = _as_str_dict(hooks["single-agy-model-guard"])
@@ -118,18 +118,22 @@ def _extract_hook_commands() -> tuple[str, str, str, str]:
     assert isinstance(pre_inv_cmd, str)
 
     pre_tool_groups = _as_obj_list(group["PreToolUse"])
-    assert len(pre_tool_groups) == 1
-    pre_tool_group = _as_str_dict(pre_tool_groups[0])
-    matcher = pre_tool_group["matcher"]
-    assert isinstance(matcher, str)
-    tool_hooks = _as_obj_list(pre_tool_group["hooks"])
-    assert len(tool_hooks) == 1
-    tool_hook = _as_str_dict(tool_hooks[0])
-    assert tool_hook.get("type") == "command"
-    pre_tool_cmd = tool_hook["command"]
-    assert isinstance(pre_tool_cmd, str)
+    assert len(pre_tool_groups) == 2
+    pre_tool_cmds: dict[str, str] = {}
+    for raw_group in pre_tool_groups:
+        pre_tool_group = _as_str_dict(raw_group)
+        matcher = pre_tool_group["matcher"]
+        assert isinstance(matcher, str)
+        assert matcher not in pre_tool_cmds
+        tool_hooks = _as_obj_list(pre_tool_group["hooks"])
+        assert len(tool_hooks) == 1
+        tool_hook = _as_str_dict(tool_hooks[0])
+        assert tool_hook.get("type") == "command"
+        pre_tool_cmd = tool_hook["command"]
+        assert isinstance(pre_tool_cmd, str)
+        pre_tool_cmds[matcher] = pre_tool_cmd
 
-    return session_cmd, pre_inv_cmd, matcher, pre_tool_cmd
+    return session_cmd, pre_inv_cmd, pre_tool_cmds
 
 
 def _run_sh(
@@ -159,10 +163,13 @@ def _env_with_xdg(xdg_dir: Path) -> dict[str, str]:
 
 
 def test_hooks_json_structure_and_matcher() -> None:
-    """Verify hooks.json uses relative paths, no ${PLUGIN_ROOT}, and exact ^swarm$ matcher."""
-    session_cmd, pre_inv_cmd, matcher, pre_tool_cmd = _extract_hook_commands()
+    """Verify hooks.json uses relative paths, no ${PLUGIN_ROOT}, and exact matchers."""
+    session_cmd, pre_inv_cmd, pre_tool_cmds = _extract_hook_commands()
+    assert set(pre_tool_cmds.keys()) == {"^swarm$", "^invoke_subagent$"}
+    swarm_cmd = pre_tool_cmds["^swarm$"]
+    subagent_cmd = pre_tool_cmds["^invoke_subagent$"]
 
-    for cmd in (session_cmd, pre_inv_cmd, pre_tool_cmd):
+    for cmd in (session_cmd, pre_inv_cmd, swarm_cmd, subagent_cmd):
         assert "./scripts/model_guard.py" in cmd
         assert "${PLUGIN_ROOT}" not in cmd
         assert "/Users/" not in cmd
@@ -170,18 +177,23 @@ def test_hooks_json_structure_and_matcher() -> None:
 
     assert "session-start" in session_cmd
     assert "pre-invocation" in pre_inv_cmd
-    assert "pre-tool-use-swarm" in pre_tool_cmd
+    assert "pre-tool-use-swarm" in swarm_cmd
+    assert "pre-tool-use-invoke-subagent" in subagent_cmd
 
-    assert matcher == "^swarm$"
-    assert re.search(matcher, "swarm") is not None
-    assert re.search(matcher, "swarm_wait") is None
-    assert re.search(matcher, "my_swarm") is None
-    assert re.search(matcher, "swarm2") is None
+    assert re.search("^swarm$", "swarm") is not None
+    assert re.search("^swarm$", "swarm_wait") is None
+    assert re.search("^swarm$", "my_swarm") is None
+    assert re.search("^swarm$", "swarm2") is None
+
+    assert re.search("^invoke_subagent$", "invoke_subagent") is not None
+    assert re.search("^invoke_subagent$", "invoke_subagent_v2") is None
+    assert re.search("^invoke_subagent$", "my_invoke_subagent") is None
+    assert re.search("^invoke_subagent$", "define_subagent") is None
 
 
 def test_hooks_session_start_command_live_sh(tmp_path: Path) -> None:
     """Exact hooks.json SessionStart command bootstraps cleanly and fails closed without clobber."""
-    session_cmd, _, _, _ = _extract_hook_commands()
+    session_cmd, _, _ = _extract_hook_commands()
     xdg_dir = tmp_path / "xdg"
     env = _env_with_xdg(xdg_dir)
 
@@ -222,7 +234,7 @@ def test_hooks_session_start_command_live_sh(tmp_path: Path) -> None:
 
 def test_hooks_pre_invocation_command_live_sh(tmp_path: Path) -> None:
     """Exact hooks.json PreInvocation command auto-bootstraps and enforces SSOT live via /bin/sh."""
-    _, pre_inv_cmd, _, _ = _extract_hook_commands()
+    _, pre_inv_cmd, _ = _extract_hook_commands()
     env = _env_with_xdg(tmp_path)
     cfg_path = tmp_path / "single-agy-model" / "config.json"
 
@@ -281,7 +293,8 @@ def test_hooks_pre_invocation_command_live_sh(tmp_path: Path) -> None:
 
 def test_hooks_pre_tool_use_command_live_sh(tmp_path: Path) -> None:
     """Exact hooks.json PreToolUse command auto-bootstraps and enforces SSOT for swarm calls."""
-    _, _, _, pre_tool_cmd = _extract_hook_commands()
+    _, _, pre_tool_cmds = _extract_hook_commands()
+    pre_tool_cmd = pre_tool_cmds["^swarm$"]
     env = _env_with_xdg(tmp_path)
 
     # Absent config auto-bootstraps and allows inherited/matching swarm calls
@@ -335,9 +348,93 @@ def test_hooks_pre_tool_use_command_live_sh(tmp_path: Path) -> None:
     assert cfg_path.is_symlink()
 
 
+def test_hooks_pre_tool_use_invoke_subagent_command_live_sh(tmp_path: Path) -> None:
+    """Exact hooks.json PreToolUse(^invoke_subagent$) coerces tiers and fails closed via /bin/sh."""
+    _, _, pre_tool_cmds = _extract_hook_commands()
+    subagent_cmd = pre_tool_cmds["^invoke_subagent$"]
+    env = _env_with_xdg(tmp_path)
+
+    # Absent config auto-bootstraps and coerces browser Model='flash' and omitted Model to 'inherit'
+    coerced_payloads = (
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","Role":"Check","Prompt":"Open","Model":"flash"}}}'
+        ),
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","Role":"Check","Prompt":"Open"}}}'
+        ),
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"research","Role":"Scan","Prompt":"Read","Model":"pro"}}}'
+        ),
+    )
+    for payload in coerced_payloads:
+        res = _run_sh(subagent_cmd, payload, cwd=REPO_ROOT, env=env)
+        assert res.returncode == 0
+        assert json.loads(res.stdout.decode("utf-8")) == {
+            "decision": "allow",
+            "overwrite": {"Model": "inherit"},
+        }
+
+    cfg_path = tmp_path / "single-agy-model" / "config.json"
+    assert cfg_path.is_file()
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+
+    # Explicit inherit passes without overwrite
+    inherit_res = _run_sh(
+        subagent_cmd,
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","Role":"Check","Prompt":"Open","Model":"inherit"}}}'
+        ),
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert inherit_res.returncode == 0
+    assert json.loads(inherit_res.stdout.decode("utf-8")) == {"decision": "allow"}
+
+    # Disallowed / malformed payloads fail closed
+    denied_payloads = (
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","Model":"FLASH"}}}'
+        ),
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","Model":"gemini-4-neon-high"}}}'
+        ),
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{}}}',
+        b"\xff\xfe",
+    )
+    for bad_payload in denied_payloads:
+        res = _run_sh(subagent_cmd, bad_payload, cwd=REPO_ROOT, env=env)
+        assert res.returncode == 0
+        parsed = _as_str_dict(json.loads(res.stdout.decode("utf-8")))
+        assert parsed.get("decision") == "deny"
+
+    # Broken symlink denies even explicit Model='inherit' without overwriting
+    cfg_path.unlink()
+    cfg_path.symlink_to(tmp_path / "dangling.json")
+    broken_res = _run_sh(
+        subagent_cmd,
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","Model":"inherit"}}}'
+        ),
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert broken_res.returncode == 0
+    assert _as_str_dict(json.loads(broken_res.stdout.decode("utf-8"))).get("decision") == "deny"
+    assert cfg_path.is_symlink()
+
+
 def test_hooks_shell_fail_closed_when_script_missing(tmp_path: Path) -> None:
     """If the guard script is missing or fails to start, || printf fails closed with exit 0."""
-    session_cmd, pre_inv_cmd, _, pre_tool_cmd = _extract_hook_commands()
+    session_cmd, pre_inv_cmd, pre_tool_cmds = _extract_hook_commands()
+    swarm_cmd = pre_tool_cmds["^swarm$"]
+    subagent_cmd = pre_tool_cmds["^invoke_subagent$"]
 
     session = _run_sh(
         session_cmd,
@@ -359,7 +456,7 @@ def test_hooks_shell_fail_closed_when_script_missing(tmp_path: Path) -> None:
     assert inv_json.get("terminationBehavior") == "terminate"
 
     pre_tool = _run_sh(
-        pre_tool_cmd,
+        swarm_cmd,
         b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"action":"add"}}}',
         cwd=tmp_path,
     )
@@ -367,13 +464,28 @@ def test_hooks_shell_fail_closed_when_script_missing(tmp_path: Path) -> None:
     tool_json = _as_str_dict(json.loads(pre_tool.stdout.decode("utf-8")))
     assert tool_json.get("decision") == "deny"
 
+    pre_sub = _run_sh(
+        subagent_cmd,
+        (
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"invoke_subagent","args":{"TypeName":"browser","Model":"inherit"}}}'
+        ),
+        cwd=tmp_path,
+    )
+    assert pre_sub.returncode == 0
+    sub_json = _as_str_dict(json.loads(pre_sub.stdout.decode("utf-8")))
+    assert sub_json.get("decision") == "deny"
+
 
 def test_hooks_shell_fail_closed_when_python_unavailable(tmp_path: Path) -> None:
     """Even with no python3 binary and empty PATH, builtin printf emits fail-closed JSON."""
-    session_cmd, pre_inv_cmd, _, pre_tool_cmd = _extract_hook_commands()
+    session_cmd, pre_inv_cmd, pre_tool_cmds = _extract_hook_commands()
     broken_session = session_cmd.replace("/usr/bin/python3", "/nonexistent/python3")
     broken_inv = pre_inv_cmd.replace("/usr/bin/python3", "/nonexistent/python3")
-    broken_tool = pre_tool_cmd.replace("/usr/bin/python3", "/nonexistent/python3")
+    broken_swarm = pre_tool_cmds["^swarm$"].replace("/usr/bin/python3", "/nonexistent/python3")
+    broken_sub = pre_tool_cmds["^invoke_subagent$"].replace(
+        "/usr/bin/python3", "/nonexistent/python3"
+    )
 
     res_session = _run_sh(
         broken_session,
@@ -397,7 +509,7 @@ def test_hooks_shell_fail_closed_when_python_unavailable(tmp_path: Path) -> None
     assert inv_json.get("terminationBehavior") == "terminate"
 
     res_tool = _run_sh(
-        broken_tool,
+        broken_swarm,
         b'{"toolCall":{"name":"swarm","args":{}}}',
         cwd=tmp_path,
         env={"PATH": ""},
@@ -405,6 +517,16 @@ def test_hooks_shell_fail_closed_when_python_unavailable(tmp_path: Path) -> None
     assert res_tool.returncode == 0
     tool_json = _as_str_dict(json.loads(res_tool.stdout.decode("utf-8")))
     assert tool_json.get("decision") == "deny"
+
+    res_sub = _run_sh(
+        broken_sub,
+        b'{"toolCall":{"name":"invoke_subagent","args":{"TypeName":"browser","Model":"flash"}}}',
+        cwd=tmp_path,
+        env={"PATH": ""},
+    )
+    assert res_sub.returncode == 0
+    sub_json = _as_str_dict(json.loads(res_sub.stdout.decode("utf-8")))
+    assert sub_json.get("decision") == "deny"
 
 
 def test_hooks_reject_cwd_config_bypass_and_no_cwd_creation_on_bad_home(tmp_path: Path) -> None:
@@ -418,7 +540,7 @@ def test_hooks_reject_cwd_config_bypass_and_no_cwd_creation_on_bad_home(tmp_path
     scripts_dir.mkdir()
     (scripts_dir / "model_guard.py").symlink_to(GUARD_SCRIPT_PATH)
 
-    session_cmd, pre_inv_cmd, _, _ = _extract_hook_commands()
+    session_cmd, pre_inv_cmd, _ = _extract_hook_commands()
     for bad_home in ("", ".", "relative"):
         res = _run_sh(
             pre_inv_cmd,
@@ -504,6 +626,24 @@ def test_guard_runs_under_current_and_system_python_isolated(tmp_path: Path) -> 
         assert res_huge.returncode == 0
         parsed_huge = _as_str_dict(json.loads(res_huge.stdout.decode("utf-8")))
         assert parsed_huge.get("terminationBehavior") == "terminate"
+
+        res_sub_coerce = subprocess.run(
+            [interp, "-I", str(GUARD_SCRIPT_PATH), "pre-tool-use-invoke-subagent"],
+            input=(
+                b'{"hookEventName":"PreToolUse",'
+                b'"toolCall":{"name":"invoke_subagent",'
+                b'"args":{"TypeName":"browser","Model":"flash"}}}'
+            ),
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        assert res_sub_coerce.returncode == 0
+        assert json.loads(res_sub_coerce.stdout.decode("utf-8")) == {
+            "decision": "allow",
+            "overwrite": {"Model": "inherit"},
+        }
 
 
 def test_plugin_manifest_schema_and_assets() -> None:
