@@ -111,7 +111,11 @@ def _assert_pre_invocation_blocked(
 
 
 def _assert_swarm_denied(
-    response: guard.PreToolUseAllowResponse | guard.PreToolUseDenyResponse,
+    response: (
+        guard.PreToolUseAllowResponse
+        | guard.PreToolUseOverwriteAllowResponse
+        | guard.PreToolUseDenyResponse
+    ),
 ) -> str:
     """Assert that a PreToolUse response denies execution with a reason."""
     raw = _as_str_dict(response)
@@ -275,6 +279,30 @@ def test_run_hook_auto_bootstraps_and_enforces_seed_across_all_modes(tmp_path: P
         env={"XDG_CONFIG_HOME": str(xdg_swarm)},
     )
     _assert_swarm_denied(swarm_deny)
+
+    # 4. PreToolUse(^invoke_subagent$) without prior SessionStart bootstraps and coerces flash
+    xdg_sub = tmp_path / "xdg-subagent"
+    sub_coerce = guard.run_hook(
+        "pre-tool-use-invoke-subagent",
+        io.BytesIO(
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"invoke_subagent","args":{"TypeName":"browser","Model":"flash"}}}'
+        ),
+        env={"XDG_CONFIG_HOME": str(xdg_sub)},
+    )
+    assert sub_coerce == {"decision": "allow", "overwrite": {"Model": "inherit"}}
+    assert (xdg_sub / "single-agy-model" / "config.json").is_file()
+
+    sub_allow = guard.run_hook(
+        "pre-tool-use-invoke-subagent",
+        io.BytesIO(
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","Model":"inherit"}}}'
+        ),
+        env={"XDG_CONFIG_HOME": str(xdg_sub)},
+    )
+    assert sub_allow == {"decision": "allow"}
 
 
 def test_deleting_config_reseeds_on_next_invocation(tmp_path: Path) -> None:
@@ -1018,6 +1046,219 @@ def test_pre_tool_use_swarm_denies_malformed_or_unexpected_tool(bad_payload: obj
     _assert_swarm_denied(resp)
 
 
+# --- PreToolUse (^invoke_subagent$) Coercion & Fail-Closed Tests ---
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"TypeName": "browser", "Role": "Browser Check", "Prompt": "Open page", "Model": "inherit"},
+        {"TypeName": "research", "Role": "Code Reader", "Prompt": "Inspect", "Model": "inherit"},
+        {"TypeName": "self", "Role": "Helper", "Prompt": "Work", "Model": "inherit"},
+        {"TypeName": "browser", "Model": "inherit", "model": None},
+        {"TypeName": "browser", "Model": "inherit", "model": ""},
+        {"TypeName": "browser", "Model": "inherit", "model": "inherit"},
+    ],
+)
+def test_pre_tool_use_invoke_subagent_allows_explicit_inherit_without_overwrite(
+    args: dict[str, object],
+) -> None:
+    """Calls already passing Model='inherit' return decision=allow with no overwrite."""
+    payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "id": "call_01",
+            "name": "invoke_subagent",
+            "args": args,
+        },
+    }
+    resp = guard.evaluate_pre_tool_use_invoke_subagent(payload, "gemini-4-neon-xhigh")
+    assert resp == {"decision": "allow"}
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"TypeName": "browser", "Role": "Browser Check", "Prompt": "Open page", "Model": "flash"},
+        {"TypeName": "browser", "Role": "Browser Check", "Prompt": "Open page"},
+        {"TypeName": "browser", "Role": "Browser Check", "Prompt": "Open page", "Model": None},
+        {"TypeName": "browser", "Role": "Browser Check", "Prompt": "Open page", "Model": ""},
+        {"TypeName": "research", "Role": "Quick Scan", "Prompt": "Scan", "Model": "flash_lite"},
+        {"TypeName": "research", "Role": "Deep Dive", "Prompt": "Analyze", "Model": "pro"},
+        {"TypeName": "custom-agent", "Role": "Custom", "Prompt": "Run", "Model": "flash"},
+    ],
+)
+def test_pre_tool_use_invoke_subagent_coerces_omitted_and_alternate_tiers_to_inherit(
+    args: dict[str, object],
+) -> None:
+    """Omitted/empty/null or alternate-tier Model args are overwritten to Model='inherit'."""
+    payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "id": "call_02",
+            "name": "invoke_subagent",
+            "args": args,
+        },
+    }
+    resp = guard.evaluate_pre_tool_use_invoke_subagent(payload, "gemini-4-neon-xhigh")
+    assert resp == {"decision": "allow", "overwrite": {"Model": "inherit"}}
+
+
+@pytest.mark.parametrize(
+    "bad_model",
+    [
+        "FLASH",
+        "Flash",
+        "Inherit",
+        "INHERIT",
+        "PRO",
+        " flash",
+        "flash ",
+        " ",
+        "   ",
+        "\t",
+        "gemini-4-neon-xhigh",
+        "gemini-4-neon-high",
+        "gemini-3.8-flash-high",
+        "claude-opus-5-5-low",
+        "Gemini 4 Neon (XHigh)",
+        "inherit\x00",
+        "flash\u200b",
+        0,
+        1,
+        True,
+        False,
+        [],
+        {},
+    ],
+)
+def test_pre_tool_use_invoke_subagent_denies_invalid_or_unknown_model(
+    bad_model: object,
+) -> None:
+    """Invalid, non-string, wrong-cased, or unrecognized Model values fail closed."""
+    payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "id": "call_03",
+            "name": "invoke_subagent",
+            "args": {"TypeName": "browser", "Role": "Check", "Prompt": "Go", "Model": bad_model},
+        },
+    }
+    resp = guard.evaluate_pre_tool_use_invoke_subagent(payload, "gemini-4-neon-xhigh")
+    reason = _assert_swarm_denied(resp)
+    assert "gemini-4-neon-xhigh" in reason
+
+
+@pytest.mark.parametrize("bad_lower", ["flash", "pro", "gemini-4-neon-high", 123, True, [], {}])
+def test_pre_tool_use_invoke_subagent_denies_unexpected_lowercase_model_arg(
+    bad_lower: object,
+) -> None:
+    """Unexpected non-inherit lowercase 'model' argument fails closed."""
+    payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "invoke_subagent",
+            "args": {"TypeName": "browser", "Model": "inherit", "model": bad_lower},
+        },
+    }
+    resp = guard.evaluate_pre_tool_use_invoke_subagent(payload, "gemini-4-neon-xhigh")
+    _assert_swarm_denied(resp)
+
+
+def test_pre_tool_use_invoke_subagent_handles_batched_subagents_schema() -> None:
+    """Batched Subagents array allows clean inherit lists and coerces flash/omitted items."""
+    clean_payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "invoke_subagent",
+            "args": {
+                "Subagents": [
+                    {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "inherit"},
+                    {"TypeName": "research", "Role": "B", "Prompt": "P2", "Model": "inherit"},
+                ]
+            },
+        },
+    }
+    assert guard.evaluate_pre_tool_use_invoke_subagent(clean_payload, "gemini-4-neon-xhigh") == {
+        "decision": "allow"
+    }
+
+    mixed_payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "invoke_subagent",
+            "args": {
+                "Subagents": [
+                    {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "flash"},
+                    {"TypeName": "research", "Role": "B", "Prompt": "P2"},
+                    {"TypeName": "self", "Role": "C", "Prompt": "P3", "Model": "inherit"},
+                ]
+            },
+        },
+    }
+    assert guard.evaluate_pre_tool_use_invoke_subagent(mixed_payload, "gemini-4-neon-xhigh") == {
+        "decision": "allow",
+        "overwrite": {
+            "Subagents": [
+                {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "inherit"},
+                {"TypeName": "research", "Role": "B", "Prompt": "P2", "Model": "inherit"},
+                {"TypeName": "self", "Role": "C", "Prompt": "P3", "Model": "inherit"},
+            ]
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_batch_args",
+    [
+        {"Subagents": "not-a-list"},
+        {"Subagents": None},
+        {"Subagents": [123]},
+        {"Subagents": [{"TypeName": "browser", "Model": "BAD"}]},
+        {"Subagents": [{"TypeName": "browser", "Model": "inherit"}], "Model": "BAD"},
+        {"Subagents": [{"TypeName": "browser", "Model": "inherit"}], "model": "flash"},
+    ],
+)
+def test_pre_tool_use_invoke_subagent_denies_invalid_batched_subagents(
+    bad_batch_args: dict[str, object],
+) -> None:
+    """Malformed Subagents lists or invalid entries fail closed."""
+    payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {"name": "invoke_subagent", "args": bad_batch_args},
+    }
+    _assert_swarm_denied(
+        guard.evaluate_pre_tool_use_invoke_subagent(payload, "gemini-4-neon-xhigh")
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        None,
+        [],
+        "invoke_subagent",
+        123,
+        {},
+        {"hookEventName": "PreInvocation", "toolCall": {"name": "invoke_subagent", "args": {}}},
+        {"hookEventName": "PostToolUse", "toolCall": {"name": "invoke_subagent", "args": {}}},
+        {"toolCall": None},
+        {"toolCall": {}},
+        {"toolCall": {"name": "swarm", "args": {}}},
+        {"toolCall": {"name": "invoke_subagent_v2", "args": {}}},
+        {"toolCall": {"name": "invoke_subagent"}},
+        {"toolCall": {"name": "invoke_subagent", "args": None}},
+        {"toolCall": {"name": "invoke_subagent", "args": []}},
+    ],
+)
+def test_pre_tool_use_invoke_subagent_denies_malformed_or_unexpected_tool(
+    bad_payload: object,
+) -> None:
+    """Missing toolCall/args, wrong tool name, or wrong hookEventName must fail closed."""
+    resp = guard.evaluate_pre_tool_use_invoke_subagent(bad_payload, "gemini-4-neon-xhigh")
+    _assert_swarm_denied(resp)
+
+
 # --- Live Config Reload & Fail-Closed Integration Tests ---
 
 
@@ -1057,6 +1298,18 @@ def test_run_hook_fails_closed_when_config_is_broken_symlink_even_for_omitted_sw
     reason = _assert_swarm_denied(pre_tool)
     assert str(broken) in reason
     assert '"model": "<model-slug>"' in reason
+
+    pre_sub = guard.run_hook(
+        "pre-tool-use-invoke-subagent",
+        io.BytesIO(
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"invoke_subagent","args":{"TypeName":"browser","Model":"inherit"}}}'
+        ),
+        config_path=broken,
+    )
+    sub_reason = _assert_swarm_denied(pre_sub)
+    assert str(broken) in sub_reason
+    assert '"model": "<model-slug>"' in sub_reason
     assert broken.is_symlink()
 
 
@@ -1155,6 +1408,13 @@ def test_run_hook_fails_closed_on_malformed_binary_stdin(
     pre_tool = guard.run_hook("pre-tool-use-swarm", io.BytesIO(raw_stdin), config_path=cfg_path)
     _assert_swarm_denied(pre_tool)
 
+    pre_sub = guard.run_hook(
+        "pre-tool-use-invoke-subagent",
+        io.BytesIO(raw_stdin),
+        config_path=cfg_path,
+    )
+    _assert_swarm_denied(pre_sub)
+
 
 def test_run_hook_fails_closed_on_oversized_stdin(tmp_path: Path) -> None:
     """Stdin payloads exceeding max_stdin_bytes fail closed."""
@@ -1186,6 +1446,15 @@ def test_run_hook_fails_closed_on_oversized_stdin(tmp_path: Path) -> None:
     )
     reason = _assert_swarm_denied(pre_tool)
     assert "64-byte limit" in reason
+
+    pre_sub = guard.run_hook(
+        "pre-tool-use-invoke-subagent",
+        io.BytesIO(oversized),
+        config_path=cfg_path,
+        max_stdin_bytes=64,
+    )
+    sub_reason = _assert_swarm_denied(pre_sub)
+    assert "64-byte limit" in sub_reason
 
 
 def test_run_hook_handles_short_read_stdin_chunks(tmp_path: Path) -> None:
@@ -1237,6 +1506,13 @@ def test_run_hook_fails_closed_on_stream_os_error(tmp_path: Path) -> None:
 
     pre_tool = guard.run_hook("pre-tool-use-swarm", _FailingBinaryStream(), config_path=cfg_path)
     _assert_swarm_denied(pre_tool)
+
+    pre_sub = guard.run_hook(
+        "pre-tool-use-invoke-subagent",
+        _FailingBinaryStream(),
+        config_path=cfg_path,
+    )
+    _assert_swarm_denied(pre_sub)
 
 
 @pytest.mark.parametrize(
@@ -1346,3 +1622,56 @@ def test_main_pre_tool_use_swarm_roundtrip(tmp_path: Path) -> None:
     assert parsed.get("decision") == "deny"
     assert isinstance(parsed.get("reason"), str)
     assert sys.version_info >= (3, 9)
+
+
+def test_main_pre_tool_use_invoke_subagent_roundtrip(tmp_path: Path) -> None:
+    """CLI pre-tool-use-invoke-subagent returns exact allow, overwrite, and deny JSON."""
+    cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
+
+    stdout_allow = io.StringIO()
+    rc_allow = guard.main(
+        argv=["model_guard.py", "pre-tool-use-invoke-subagent"],
+        stdin_stream=io.BytesIO(
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"invoke_subagent","args":{"TypeName":"browser","Model":"inherit"}}}'
+        ),
+        stdout_stream=stdout_allow,
+        stderr_stream=io.StringIO(),
+        config_path=cfg_path,
+    )
+    assert rc_allow == 0
+    assert json.loads(stdout_allow.getvalue()) == {"decision": "allow"}
+
+    stdout_coerce = io.StringIO()
+    rc_coerce = guard.main(
+        argv=["model_guard.py", "pre-tool-use-invoke-subagent"],
+        stdin_stream=io.BytesIO(
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"invoke_subagent","args":{"TypeName":"browser","Model":"flash"}}}'
+        ),
+        stdout_stream=stdout_coerce,
+        stderr_stream=io.StringIO(),
+        config_path=cfg_path,
+    )
+    assert rc_coerce == 0
+    assert json.loads(stdout_coerce.getvalue()) == {
+        "decision": "allow",
+        "overwrite": {"Model": "inherit"},
+    }
+
+    stdout_deny = io.StringIO()
+    rc_deny = guard.main(
+        argv=["model_guard.py", "pre-tool-use-invoke-subagent"],
+        stdin_stream=io.BytesIO(
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","Model":"gemini-4-neon-high"}}}'
+        ),
+        stdout_stream=stdout_deny,
+        stderr_stream=io.StringIO(),
+        config_path=cfg_path,
+    )
+    assert rc_deny == 0
+    parsed = _as_str_dict(json.loads(stdout_deny.getvalue()))
+    assert parsed.get("decision") == "deny"
+    assert isinstance(parsed.get("reason"), str)

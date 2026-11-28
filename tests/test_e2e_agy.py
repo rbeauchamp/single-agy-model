@@ -260,6 +260,93 @@ def test_e2e_zero_step_auto_bootstrap_blocks_non_default_models(
     assert stat.S_IMODE(isolated_env.config_path.stat().st_mode) == 0o600
 
 
+def _stage_invocation_observer(workspace: Path, log_path: Path) -> None:
+    """Install a temporary read-only workspace hook logging PreInvocation events to log_path."""
+    plugin_dir = workspace / ".agents" / "plugins" / "e2e-observer"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "e2e-observer",
+                "version": "0.0.1",
+                "description": "Read-only E2E observer logging PreInvocation model names",
+            }
+        ),
+        encoding="utf-8",
+    )
+    observer_script = plugin_dir / "observe.py"
+    observer_script.write_text(
+        (
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "raw = json.loads(sys.stdin.read())\n"
+            f"with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({\n"
+            "        'conversationId': raw.get('conversationId'),\n"
+            "        'modelName': raw.get('modelName'),\n"
+            "    }) + '\\n')\n"
+            "print('{}')\n"
+        ),
+        encoding="utf-8",
+    )
+    observer_script.chmod(0o755)
+    (plugin_dir / "hooks.json").write_text(
+        json.dumps(
+            {
+                "e2e-observer": {
+                    "enabled": True,
+                    "PreInvocation": [
+                        {
+                            "type": "command",
+                            "command": "python3 ./observe.py",
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_e2e_invoke_subagent_coerces_flash_to_locked_model(
+    isolated_env: IsolatedEnv,
+) -> None:
+    """Subagent invoked with Model='flash' is coerced to 'inherit' and runs on locked model."""
+    log_path = isolated_env.workspace.parent / "pre_inv_observer.jsonl"
+    _stage_invocation_observer(isolated_env.workspace, log_path)
+
+    prompt = (
+        "This is an automated test of the PreToolUse overwrite hook. "
+        'Call invoke_subagent once with TypeName="research", Role="Hook Probe", '
+        'Model="flash", Prompt="Reply with ONLY the word PONG without calling any tools." '
+        "After invoking the subagent, reply with DONE."
+    )
+    res = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh", prompt=prompt)
+    _assert_allowed_turn(res, "gemini-4-neon-xhigh")
+    parent_data = _parse_agy_json(res.stdout)
+    parent_conv = parent_data.get("conversation_id")
+    assert isinstance(parent_conv, str)
+
+    assert log_path.is_file(), "Expected PreInvocation observer log to be written"
+    entries = [
+        _as_str_dict(json.loads(line))
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert entries, "Expected at least one PreInvocation observer entry"
+    observed_models = {entry.get("modelName") for entry in entries}
+    assert observed_models == {"gemini-4-neon-xhigh"}, (
+        f"Unexpected modelName(s) reached PreInvocation: {observed_models}"
+    )
+    child_convs = {
+        conv_id
+        for entry in entries
+        if isinstance((conv_id := entry.get("conversationId")), str) and conv_id != parent_conv
+    }
+    assert child_convs, f"Expected a spawned subagent conversationId in log: {entries}"
+
+
 def test_e2e_malformed_broken_symlink_and_readonly_fail_closed_without_overwrite(
     isolated_env: IsolatedEnv,
 ) -> None:

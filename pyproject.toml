@@ -1,7 +1,7 @@
 [project]
 name = "single-agy-model"
-version = "1.1.0"
-description = "Antigravity plugin enforcing a single locally configured model and effort across sessions and swarms."
+version = "1.2.0"
+description = "Antigravity plugin enforcing a single locally configured model and effort across sessions, subagents, and swarms."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
