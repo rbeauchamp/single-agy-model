@@ -16,6 +16,8 @@ That's it. On the first session start or turn, the plugin atomically creates `~/
 
 Once created, `~/.config/single-agy-model/config.json` is never overwritten by the plugin and survives plugin updates and uninstalls.
 
+> **Updates are manual:** Antigravity does not auto-update plugins installed from a GitHub URL or local path (`agy plugin` has no `update` subcommand and does not poll GitHub for new releases). To upgrade to a newer release, reinstall manually with `agy plugin uninstall single-agy-model && agy plugin install https://github.com/rbeauchamp/single-agy-model`.
+
 ## How It Works
 
 The plugin ships fail-closed lifecycle hooks in [`hooks.json`](hooks.json) backed by a zero-dependency Python 3.9+ standard-library guard at [`scripts/model_guard.py`](scripts/model_guard.py), a single bundled seed file at [`scripts/default_config.json`](scripts/default_config.json), and an always-on agent rule at [`rules/AGENTS.md`](rules/AGENTS.md):
@@ -62,7 +64,7 @@ agy plugin install https://github.com/rbeauchamp/single-agy-model
 agy plugin list --json
 ```
 
-Installing globally stages the plugin into `~/.gemini/config/plugins/single-agy-model/` and syncs it across Antigravity CLI, Antigravity App, and IDE extensions. For private GitHub repositories, ensure HTTPS Git authentication is configured (for example via `gh auth setup-git`), or clone locally and install from the checkout (or run `/plugin install <local-path>` inside an interactive `agy` session):
+Installing globally performs a one-time shallow clone into `~/.gemini/config/plugins/single-agy-model/` and syncs the installed copy across Antigravity CLI, Antigravity App, and IDE extensions. Because GitHub URL and local installs do not auto-update on new releases, re-run the manual update command in [Enable, disable, update, and uninstall](#enable-disable-update-and-uninstall) whenever you want to pull a newer version. To install from a local checkout (or a private fork with HTTPS Git auth such as `gh auth setup-git`), clone the repository and install from the directory (or run `/plugin install <local-path>` inside an interactive `agy` session):
 
 ```sh
 gh repo clone rbeauchamp/single-agy-model
