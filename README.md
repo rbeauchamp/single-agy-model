@@ -16,7 +16,13 @@ That's it. On the first session start or turn, the plugin atomically creates `~/
 
 Once created, `~/.config/single-agy-model/config.json` is never overwritten by the plugin and survives plugin updates and uninstalls.
 
-> **Updates are manual:** Antigravity does not auto-update plugins installed from a GitHub URL or local path (`agy plugin` has no `update` subcommand and does not poll GitHub for new releases). To upgrade to a newer release, reinstall manually with `agy plugin uninstall single-agy-model && agy plugin install https://github.com/rbeauchamp/single-agy-model`.
+### Updating
+
+Antigravity does not auto-update plugins installed from a GitHub URL or local path (`agy plugin` has no `update` subcommand and does not poll GitHub for new releases). To upgrade to a newer release, reinstall manually:
+
+```sh
+agy plugin uninstall single-agy-model && agy plugin install https://github.com/rbeauchamp/single-agy-model
+```
 
 ## How It Works
 
