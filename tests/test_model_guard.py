@@ -1215,8 +1215,15 @@ def test_pre_tool_use_invoke_subagent_handles_batched_subagents_schema() -> None
         {"Subagents": None},
         {"Subagents": [123]},
         {"Subagents": [{"TypeName": "browser", "Model": "BAD"}]},
+        {"Subagents": [{"TypeName": "browser", "Model": "BAD"}], "Model": "flash"},
+        {"Subagents": "not-a-list", "Model": "flash"},
         {"Subagents": [{"TypeName": "browser", "Model": "inherit"}], "Model": "BAD"},
+        {"Subagents": [{"TypeName": "browser", "Model": "inherit"}], "Model": 123},
+        {"Subagents": [{"TypeName": "browser", "Model": "inherit"}], "Model": "gemini-4-neon-high"},
+        {"Subagents": [], "Model": "BAD"},
+        {"Subagents": [], "Model": 123},
         {"Subagents": [{"TypeName": "browser", "Model": "inherit"}], "model": "flash"},
+        {"Subagents": [], "model": "flash"},
     ],
 )
 def test_pre_tool_use_invoke_subagent_denies_invalid_batched_subagents(
@@ -1230,6 +1237,122 @@ def test_pre_tool_use_invoke_subagent_denies_invalid_batched_subagents(
     _assert_swarm_denied(
         guard.evaluate_pre_tool_use_invoke_subagent(payload, "gemini-4-neon-xhigh")
     )
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        # Top-level Model='inherit' with clean or empty Subagents requires no overwrite
+        (
+            {
+                "Model": "inherit",
+                "Subagents": [
+                    {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "inherit"},
+                ],
+            },
+            {"decision": "allow"},
+        ),
+        (
+            {"Model": "inherit", "Subagents": []},
+            {"decision": "allow"},
+        ),
+        (
+            {
+                "Model": "inherit",
+                "model": "inherit",
+                "Subagents": [
+                    {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "inherit"},
+                ],
+            },
+            {"decision": "allow"},
+        ),
+        (
+            {
+                "model": "",
+                "Subagents": [
+                    {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "inherit"},
+                ],
+            },
+            {"decision": "allow", "overwrite": {"Model": "inherit"}},
+        ),
+        # Top-level Model='inherit' with coercible Subagents overwrites Subagents only
+        (
+            {
+                "Model": "inherit",
+                "Subagents": [
+                    {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "flash"},
+                ],
+            },
+            {
+                "decision": "allow",
+                "overwrite": {
+                    "Subagents": [
+                        {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "inherit"},
+                    ]
+                },
+            },
+        ),
+        # Top-level coercible Model with all-inherit Subagents overwrites top-level Model
+        (
+            {
+                "Model": "flash",
+                "Subagents": [
+                    {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "inherit"},
+                ],
+            },
+            {"decision": "allow", "overwrite": {"Model": "inherit"}},
+        ),
+        # Top-level coercible Model / null / empty with empty Subagents overwrites top-level Model
+        (
+            {"Model": "flash", "Subagents": []},
+            {"decision": "allow", "overwrite": {"Model": "inherit"}},
+        ),
+        (
+            {"Model": "pro", "Subagents": []},
+            {"decision": "allow", "overwrite": {"Model": "inherit"}},
+        ),
+        (
+            {"Model": None, "Subagents": []},
+            {"decision": "allow", "overwrite": {"Model": "inherit"}},
+        ),
+        (
+            {"Model": "", "Subagents": []},
+            {"decision": "allow", "overwrite": {"Model": "inherit"}},
+        ),
+        # Top-level coercible Model AND coercible Subagents overwrites BOTH
+        (
+            {
+                "Model": "pro",
+                "Subagents": [
+                    {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "flash"},
+                    {"TypeName": "research", "Role": "B", "Prompt": "P2"},
+                    {"TypeName": "self", "Role": "C", "Prompt": "P3", "Model": "inherit"},
+                ],
+            },
+            {
+                "decision": "allow",
+                "overwrite": {
+                    "Model": "inherit",
+                    "Subagents": [
+                        {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "inherit"},
+                        {"TypeName": "research", "Role": "B", "Prompt": "P2", "Model": "inherit"},
+                        {"TypeName": "self", "Role": "C", "Prompt": "P3", "Model": "inherit"},
+                    ],
+                },
+            },
+        ),
+    ],
+)
+def test_pre_tool_use_invoke_subagent_coerces_mixed_top_level_model_and_subagents(
+    args: dict[str, object],
+    expected: dict[str, object],
+) -> None:
+    """Mixed top-level Model + Subagents coerces top-level Model and batch entries consistently."""
+    payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {"name": "invoke_subagent", "args": args},
+    }
+    assert guard.evaluate_pre_tool_use_invoke_subagent(payload, "gemini-4-neon-xhigh") == expected
 
 
 @pytest.mark.parametrize(

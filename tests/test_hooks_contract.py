@@ -7,6 +7,7 @@ import ast
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from typing import cast
 from xml.etree import ElementTree as ET
 
 import model_guard as guard
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_JSON_PATH = REPO_ROOT / "plugin.json"
@@ -23,6 +25,29 @@ GUARD_SCRIPT_PATH = REPO_ROOT / "scripts" / "model_guard.py"
 DEFAULT_CONFIG_PATH = REPO_ROOT / "scripts" / "default_config.json"
 LOGO_SVG_PATH = REPO_ROOT / "assets" / "logo.svg"
 RULES_AGENTS_PATH = REPO_ROOT / "rules" / "AGENTS.md"
+README_PATH = REPO_ROOT / "README.md"
+
+# Construct forbidden workstation home-path prefixes dynamically so this test file itself
+# stays scanned by test_no_hardcoded_local_paths_in_repo without exclusions.
+FORBIDDEN_MACOS_HOME_PREFIX = "/" + "Users/"
+FORBIDDEN_LINUX_HOME_PREFIX = "/" + "home/"
+
+FALLBACK_IGNORED_DIRS = frozenset(
+    {
+        ".git",
+        ".hypothesis",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "__pycache__",
+        "build",
+        "dist",
+        "htmlcov",
+        "venv",
+    }
+)
+FALLBACK_IGNORED_FILES = frozenset({".DS_Store", ".coverage"})
 
 ALLOWED_PLUGIN_JSON_KEYS = frozenset(
     {
@@ -96,9 +121,8 @@ def _load_json_dict(path: Path) -> dict[str, object]:
     return _as_str_dict(raw)
 
 
-def _extract_hook_commands() -> tuple[str, str, dict[str, str]]:
-    """Extract (session_start_cmd, pre_inv_cmd, pre_tool_cmds_by_matcher) from hooks.json."""
-    hooks = _load_json_dict(HOOKS_JSON_PATH)
+def _parse_hook_commands(hooks: dict[str, object]) -> tuple[str, str, dict[str, str]]:
+    """Validate a hook manifest dict and extract (session_start, pre_inv, pre_tool_by_matcher)."""
     assert list(hooks.keys()) == ["single-agy-model-guard"]
     group = _as_str_dict(hooks["single-agy-model-guard"])
     assert group.get("enabled") is True
@@ -134,6 +158,30 @@ def _extract_hook_commands() -> tuple[str, str, dict[str, str]]:
         pre_tool_cmds[matcher] = pre_tool_cmd
 
     return session_cmd, pre_inv_cmd, pre_tool_cmds
+
+
+def _extract_hook_commands() -> tuple[str, str, dict[str, str]]:
+    """Extract (session_start_cmd, pre_inv_cmd, pre_tool_cmds_by_matcher) from hooks.json."""
+    return _parse_hook_commands(_load_json_dict(HOOKS_JSON_PATH))
+
+
+def _extract_readme_standalone_hook_commands() -> tuple[str, str, dict[str, str]]:
+    """Extract and validate the standalone .agents/hooks.json JSON block from README.md."""
+    readme_text = README_PATH.read_text(encoding="utf-8")
+    section_marker = "### Native `/swarm` Workers"
+    section_start = readme_text.find(section_marker)
+    assert section_start != -1, f"Missing {section_marker!r} section in README.md"
+    next_heading = re.search(r"(?m)^##\s+", readme_text[section_start + len(section_marker) :])
+    section_end = (
+        section_start + len(section_marker) + next_heading.start()
+        if next_heading is not None
+        else len(readme_text)
+    )
+    section_text = readme_text[section_start:section_end]
+    match = re.search(r"```json\n(.*?)\n```", section_text, re.DOTALL)
+    assert match is not None, "Missing fenced JSON block under Native `/swarm` Workers in README.md"
+    parsed: object = json.loads(match.group(1))
+    return _parse_hook_commands(_as_str_dict(parsed))
 
 
 def _run_sh(
@@ -172,7 +220,7 @@ def test_hooks_json_structure_and_matcher() -> None:
     for cmd in (session_cmd, pre_inv_cmd, swarm_cmd, subagent_cmd):
         assert "./scripts/model_guard.py" in cmd
         assert "${PLUGIN_ROOT}" not in cmd
-        assert "/Users/" not in cmd
+        assert FORBIDDEN_MACOS_HOME_PREFIX not in cmd
         assert "|| printf" in cmd
 
     assert "session-start" in session_cmd
@@ -729,21 +777,190 @@ def test_zero_hardcoded_model_defaults_in_runtime_files() -> None:
     assert parsed_seed.allowed_slug == "gemini-4-neon-xhigh"
 
 
+def _iter_tracked_repo_files() -> list[Path]:
+    """Return all tracked repository files via git, falling back to a clean tree walk."""
+    git_bin = shutil.which("git")
+    if git_bin is not None and (REPO_ROOT / ".git").exists():
+        res = subprocess.run(
+            [git_bin, "ls-files", "-z"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        if res.returncode == 0 and res.stdout:
+            return sorted(
+                REPO_ROOT / rel
+                for raw in res.stdout.split(b"\x00")
+                if raw
+                for rel in (raw.decode("utf-8"),)
+                if (REPO_ROOT / rel).is_file()
+            )
+
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
+        dirnames[:] = sorted(name for name in dirnames if name not in FALLBACK_IGNORED_DIRS)
+        base = Path(dirpath)
+        for filename in sorted(filenames):
+            if filename in FALLBACK_IGNORED_FILES or filename.endswith((".pyc", ".pyo")):
+                continue
+            candidate = base / filename
+            if candidate.is_file():
+                files.append(candidate)
+    return sorted(files)
+
+
 def test_no_hardcoded_local_paths_in_repo() -> None:
-    """No tracked plugin or documentation file contains local workstation paths."""
-    files_to_scan = [
+    """No tracked repository file contains hardcoded local workstation home paths."""
+    files_to_scan = _iter_tracked_repo_files()
+    assert len(files_to_scan) >= 15, f"Expected full repository scan, got {len(files_to_scan)}"
+    expected_present = {
         PLUGIN_JSON_PATH,
         HOOKS_JSON_PATH,
         GUARD_SCRIPT_PATH,
-        DEFAULT_CONFIG_PATH,
-        LOGO_SVG_PATH,
-        RULES_AGENTS_PATH,
-        REPO_ROOT / "README.md",
-        REPO_ROOT / "Makefile",
-        REPO_ROOT / "pyproject.toml",
+        README_PATH,
+        REPO_ROOT / "CONTRIBUTING.md",
+        REPO_ROOT / "SECURITY.md",
         REPO_ROOT / ".github" / "workflows" / "ci.yml",
-    ]
+        Path(__file__).resolve(),
+    }
+    scanned_set = set(files_to_scan)
+    missing = expected_present - scanned_set
+    assert not missing, f"Missing expected files: {missing}"
+
     for path in files_to_scan:
         content = path.read_text(encoding="utf-8")
-        assert "/Users/" not in content, f"Local path leaked in {path}"
-        assert "/home/dev" not in content, f"Local path leaked in {path}"
+        assert FORBIDDEN_MACOS_HOME_PREFIX not in content, f"Local macOS path leaked in {path}"
+        assert FORBIDDEN_LINUX_HOME_PREFIX not in content, f"Local Linux path leaked in {path}"
+
+
+def test_readme_standalone_swarm_hooks_contract(tmp_path: Path) -> None:
+    """README standalone .agents/hooks.json snippet is valid JSON and enforces fail-closed."""
+    session_cmd, pre_inv_cmd, pre_tool_cmds = _extract_readme_standalone_hook_commands()
+    assert set(pre_tool_cmds.keys()) == {"^swarm$", "^invoke_subagent$"}
+    swarm_cmd = pre_tool_cmds["^swarm$"]
+    subagent_cmd = pre_tool_cmds["^invoke_subagent$"]
+
+    for cmd in (session_cmd, pre_inv_cmd, swarm_cmd, subagent_cmd):
+        assert "$HOME/.gemini/config/plugins/single-agy-model/scripts/model_guard.py" in cmd
+        assert "${PLUGIN_ROOT}" not in cmd
+        assert FORBIDDEN_MACOS_HOME_PREFIX not in cmd
+        assert "|| printf" in cmd
+
+    assert "session-start" in session_cmd
+    assert "pre-invocation" in pre_inv_cmd
+    assert "pre-tool-use-swarm" in swarm_cmd
+    assert "pre-tool-use-invoke-subagent" in subagent_cmd
+
+    # Stage a disposable HOME pointing ~/.gemini/config/plugins/single-agy-model to REPO_ROOT
+    fake_home = tmp_path / "home-root"
+    plugins_dir = fake_home / ".gemini" / "config" / "plugins"
+    plugins_dir.mkdir(parents=True)
+    (plugins_dir / "single-agy-model").symlink_to(REPO_ROOT)
+    xdg_dir = tmp_path / "xdg"
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(fake_home), "XDG_CONFIG_HOME": str(xdg_dir)}
+
+    res_session = _run_sh(session_cmd, b'{"hookEventName":"SessionStart"}', cwd=tmp_path, env=env)
+    assert res_session.returncode == 0
+    assert json.loads(res_session.stdout.decode("utf-8")) == {}
+
+    res_inv_ok = _run_sh(
+        pre_inv_cmd,
+        b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
+        cwd=tmp_path,
+        env=env,
+    )
+    assert res_inv_ok.returncode == 0
+    assert json.loads(res_inv_ok.stdout.decode("utf-8")) == {}
+
+    res_inv_block = _run_sh(
+        pre_inv_cmd,
+        b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-high"}',
+        cwd=tmp_path,
+        env=env,
+    )
+    assert res_inv_block.returncode == 0
+    assert (
+        _as_str_dict(json.loads(res_inv_block.stdout.decode("utf-8"))).get("terminationBehavior")
+        == "terminate"
+    )
+
+    res_swarm_deny = _run_sh(
+        swarm_cmd,
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"model":"flash"}}}',
+        cwd=tmp_path,
+        env=env,
+    )
+    assert res_swarm_deny.returncode == 0
+    assert _as_str_dict(json.loads(res_swarm_deny.stdout.decode("utf-8"))).get("decision") == "deny"
+
+    res_sub_coerce = _run_sh(
+        subagent_cmd,
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","Model":"flash"}}}'
+        ),
+        cwd=tmp_path,
+        env=env,
+    )
+    assert res_sub_coerce.returncode == 0
+    assert json.loads(res_sub_coerce.stdout.decode("utf-8")) == {
+        "decision": "allow",
+        "overwrite": {"Model": "inherit"},
+    }
+
+    # Empty or relative HOME must fail closed across all 4 standalone hook commands
+    for bad_home in ("", "relative/home"):
+        bad_env = {"PATH": "/usr/bin:/bin", "HOME": bad_home}
+        bad_sess = _run_sh(
+            session_cmd, b'{"hookEventName":"SessionStart"}', cwd=tmp_path, env=bad_env
+        )
+        assert bad_sess.returncode == 0
+        assert len(_as_obj_list(_as_str_dict(json.loads(bad_sess.stdout)).get("injectSteps"))) == 1
+
+        bad_inv = _run_sh(
+            pre_inv_cmd,
+            b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
+            cwd=tmp_path,
+            env=bad_env,
+        )
+        assert bad_inv.returncode == 0
+        assert (
+            _as_str_dict(json.loads(bad_inv.stdout.decode("utf-8"))).get("terminationBehavior")
+            == "terminate"
+        )
+
+        for tool_cmd, payload in (
+            (
+                swarm_cmd,
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{}}}',
+            ),
+            (
+                subagent_cmd,
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent","args":{}}}',
+            ),
+        ):
+            bad_tool = _run_sh(tool_cmd, payload, cwd=tmp_path, env=bad_env)
+            assert bad_tool.returncode == 0
+            assert (
+                _as_str_dict(json.loads(bad_tool.stdout.decode("utf-8"))).get("decision") == "deny"
+            )
+
+
+@pytest.mark.skipif(shutil.which("shellcheck") is None, reason="shellcheck not found on PATH")
+def test_readme_standalone_swarm_hooks_shellcheck() -> None:
+    """Every standalone .agents/hooks.json command in README.md passes shellcheck -s sh."""
+    shellcheck_bin = shutil.which("shellcheck")
+    assert shellcheck_bin is not None
+    session_cmd, pre_inv_cmd, pre_tool_cmds = _extract_readme_standalone_hook_commands()
+    cmds = [session_cmd, pre_inv_cmd, *pre_tool_cmds.values()]
+    for cmd in cmds:
+        res = subprocess.run(
+            [shellcheck_bin, "-s", "sh", "-"],
+            input=cmd,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        assert res.returncode == 0, f"shellcheck failed:\n{res.stdout}\n{res.stderr}"

@@ -15,6 +15,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added standalone workspace `.agents/hooks.json` workaround documentation in `README.md` and an isolated live `agy -p` E2E test (`test_e2e_swarm_worker_standalone_hooks_enforce_pre_tool_use`) verifying worker-side `PreToolUse` (`^swarm$`) enforcement (`#6`).
 - Added hash-pinned development requirements (`requirements/dev-test.txt` for Python 3.9+ `pytest` and `requirements/dev-lint.txt` for Python 3.10+ linters and type checkers) installed via `pip --require-hashes` across `.github/workflows/ci.yml`, `.no-mistakes.yaml`, `CONTRIBUTING.md`, and `README.md`.
 - Added the `lint-workflows` CI job in `.github/workflows/ci.yml` running SHA-256-verified `actionlint` (`1.7.12` with `shellcheck`) and SHA-256-verified `zizmor` (`1.33.1`).
+- Expanded contract tests in `tests/test_hooks_contract.py` to scan all tracked repository files dynamically for hardcoded local workstation paths and to validate and `shellcheck` `README.md`'s standalone `.agents/hooks.json` `/swarm` snippet.
+
+### Fixed
+
+- Fixed `evaluate_pre_tool_use_invoke_subagent` in `scripts/model_guard.py` so payloads combining `Subagents` with a coercible top-level `Model` (such as `"flash"`, `"pro"`, `null`, or `""`) coerce top-level `Model` alongside any coercible `Subagents` entries instead of silently allowing top-level `Model` uncoerced.
 
 ### Changed
 
