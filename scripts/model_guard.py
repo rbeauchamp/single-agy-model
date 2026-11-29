@@ -989,26 +989,28 @@ def _inspect_subagent_model_spec(
 def _evaluate_subagents_batch(
     raw_subagents: object,
     allowed_slug: str,
-) -> PreToolUseAllowResponse | PreToolUseOverwriteAllowResponse | PreToolUseDenyResponse:
-    """Validate and coerce a batched ``Subagents`` list to ``Model='inherit'``."""
+) -> tuple[list[object] | None, str | None]:
+    """Validate a batched ``Subagents`` list, returning ``(coerced_list_or_none, error)``."""
     if not isinstance(raw_subagents, list):
-        return _deny_swarm(
+        msg = (
             f"Invalid 'Subagents' argument ({_format_value_for_message(raw_subagents)}): "
             f"expected a list of subagent specs inheriting '{allowed_slug}'."
         )
+        return None, msg
 
     updated_specs: list[object] = []
     any_modified = False
     for raw_item in cast("list[object]", raw_subagents):
         spec = _narrow_str_dict(raw_item)
         if spec is None:
-            return _deny_swarm(
+            msg = (
                 f"Invalid entry in 'Subagents' ({_format_value_for_message(raw_item)}): "
                 f"expected a JSON object inheriting '{allowed_slug}'."
             )
+            return None, msg
         needs_overwrite, error_detail = _inspect_subagent_model_spec(spec, allowed_slug)
         if error_detail is not None:
-            return _deny_swarm(error_detail)
+            return None, error_detail
         if needs_overwrite:
             coerced = dict(spec)
             coerced["Model"] = SUBAGENT_INHERIT_MODEL
@@ -1017,8 +1019,34 @@ def _evaluate_subagents_batch(
         else:
             updated_specs.append(spec)
 
-    if any_modified:
-        return {"decision": "allow", "overwrite": {"Subagents": updated_specs}}
+    return (updated_specs if any_modified else None), None
+
+
+def _evaluate_batched_invoke_subagent_args(
+    tool_args: dict[str, object],
+    allowed_slug: str,
+) -> PreToolUseAllowResponse | PreToolUseOverwriteAllowResponse | PreToolUseDenyResponse:
+    """Validate and coerce ``invoke_subagent`` args containing a ``Subagents`` batch."""
+    top_needs_overwrite = False
+    if "Model" in tool_args or "model" in tool_args:
+        top_needs_overwrite, top_error = _inspect_subagent_model_spec(tool_args, allowed_slug)
+        if top_error is not None:
+            return _deny_swarm(top_error)
+
+    coerced_subagents, batch_error = _evaluate_subagents_batch(
+        tool_args["Subagents"],
+        allowed_slug,
+    )
+    if batch_error is not None:
+        return _deny_swarm(batch_error)
+
+    overwrite: dict[str, object] = {}
+    if top_needs_overwrite:
+        overwrite["Model"] = SUBAGENT_INHERIT_MODEL
+    if coerced_subagents is not None:
+        overwrite["Subagents"] = coerced_subagents
+    if overwrite:
+        return {"decision": "allow", "overwrite": overwrite}
     return {"decision": "allow"}
 
 
@@ -1039,11 +1067,7 @@ def evaluate_pre_tool_use_invoke_subagent(
         )
 
     if "Subagents" in tool_args:
-        if "Model" in tool_args or "model" in tool_args:
-            _, top_error = _inspect_subagent_model_spec(tool_args, allowed_slug)
-            if top_error is not None:
-                return _deny_swarm(top_error)
-        return _evaluate_subagents_batch(tool_args["Subagents"], allowed_slug)
+        return _evaluate_batched_invoke_subagent_args(tool_args, allowed_slug)
 
     needs_overwrite, error_detail = _inspect_subagent_model_spec(tool_args, allowed_slug)
     if error_detail is not None:
