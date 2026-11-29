@@ -84,7 +84,6 @@ body:
     attributes:
       label: Redacted config & environment context (optional)
       description: Sanitized `config.json` shape, whether `XDG_CONFIG_HOME` is set, and whether the plugin is installed globally or per-workspace.
-      render: json
     validations:
       required: false
 
