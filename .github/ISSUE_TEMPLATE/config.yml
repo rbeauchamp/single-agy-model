@@ -1,4 +1,8 @@
+blank_issues_enabled: false
 contact_links:
   - name: Report a security vulnerability privately
     url: https://github.com/rbeauchamp/single-agy-model/security/advisories/new
     about: Report a vulnerability covered by SECURITY.md privately to the maintainers.
+  - name: Read documentation and support guidance
+    url: https://github.com/rbeauchamp/single-agy-model/blob/main/SUPPORT.md
+    about: Check installation, troubleshooting, and Trusted Computing Base boundaries before opening an issue.

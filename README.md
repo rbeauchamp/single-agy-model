@@ -1,5 +1,7 @@
 # Single AGY Model
 
+[![CI](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml/badge.svg)](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/rbeauchamp/single-agy-model)](https://github.com/rbeauchamp/single-agy-model/releases) [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](#invariants-to-preserve-when-enhancing) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 An Antigravity plugin that strictly enforces **one locally configured model and reasoning effort** across Antigravity CLI (`agy`), Antigravity App, and IDE sessions. Installation takes **1 command** with zero manual config creation: on first run, the plugin automatically creates `~/.config/single-agy-model/config.json` from its bundled initial seed (`{"model": "gemini-4-neon", "effort": "xhigh"}`), and any later edit to that single local SSOT file takes effect immediately on the next turn without releasing, reinstalling, or restarting anything.
 
 ## Quick Install (1 Step)
@@ -224,10 +226,15 @@ make clean
 
 ### Versioning & releasing
 
-1. Bump `"version"` in **both** `plugin.json` and `pyproject.toml` following Semantic Versioning (`fix` → patch, `feat` → minor, breaking change → major); `tests/test_hooks_contract.py` verifies they stay in sync.
-2. Run `make check` and `make test-e2e` cleanly, open a pull request with Conventional Commits (`type(scope): summary`) following [CONTRIBUTING.md](CONTRIBUTING.md), and squash-merge to `main` after peer review and required CI checks pass.
-3. Confirm GitHub Actions CI passes across all matrix legs on `main`.
-4. Push a GPG-signed annotated tag (`git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`). Pushing `v*` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which re-runs `.github/workflows/ci.yml`, verifies tag signature, `origin/main` ancestry, and `plugin.json`/`pyproject.toml` version parity, and publishes the GitHub Release; afterward verify remote strict validation (`agy plugin validate --strict https://github.com/rbeauchamp/single-agy-model`).
+See [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-reviews--releases) for the Semantic Versioning, [CHANGELOG.md](CHANGELOG.md), and signed-tag release procedure ([`.github/workflows/release.yml`](.github/workflows/release.yml)), and [GOVERNANCE.md](GOVERNANCE.md#branch-protection--release-authority) for release authority.
+
+## Community, Support & Security
+
+- **Contributing & AI Policy:** Read [CONTRIBUTING.md](CONTRIBUTING.md) for local verification, fork pull request expectations, commit signing, and the AI-assisted contribution policy.
+- **Security Policy:** Report vulnerabilities or model-lock bypasses privately per [SECURITY.md](SECURITY.md) through [GitHub Private Vulnerability Reporting](https://github.com/rbeauchamp/single-agy-model/security/advisories/new).
+- **Support:** See [SUPPORT.md](SUPPORT.md) for troubleshooting guidance, issue templates, and best-effort support boundaries.
+- **Governance & Conduct:** See [GOVERNANCE.md](GOVERNANCE.md) for maintainer roles and release authority, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community standards and enforcement.
+- **Release History:** See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/rbeauchamp/single-agy-model/releases).
 
 ## License
 

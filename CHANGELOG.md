@@ -1,0 +1,74 @@
+# Changelog
+
+All notable changes to `single-agy-model` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+`plugin.json` and `pyproject.toml` on `main` are currently staged at `1.2.1` pending the next signed release tag (`v1.2.1`).
+
+### Added
+
+- Added repository governance and community stewardship documentation: `GOVERNANCE.md`, `SUPPORT.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.github/CODEOWNERS`, `.github/pull_request_template.md`, `.github/release.yml`, and structured YAML issue templates under `.github/ISSUE_TEMPLATE/` (`#5`, and community stewardship follow-up).
+- Added `.no-mistakes.yaml`, `.github/dependabot.yml` (`github-actions`), `.github/workflows/auto-assign-issue.yml`, `.github/workflows/release.yml` (verified signed-tag GitHub Release automation), and `workflow_call` support in `.github/workflows/ci.yml` (`#5`).
+- Added standalone workspace `.agents/hooks.json` workaround documentation in `README.md` and an isolated live `agy -p` E2E test (`test_e2e_swarm_worker_standalone_hooks_enforce_pre_tool_use`) verifying worker-side `PreToolUse` (`^swarm$`) enforcement (`#6`).
+
+### Changed
+
+- Updated `rules/AGENTS.md` and `SECURITY.md` to document Antigravity `1.5.20`'s omission of plugin bundles inside native `/swarm` worker conversations, require coordinators to instruct workers never to switch models, and point to the standalone `.agents/hooks.json` guard (`#6`).
+- Documented manual plugin updating (`agy plugin uninstall single-agy-model && agy plugin install https://github.com/rbeauchamp/single-agy-model`) as a copyable shell snippet in `README.md`, noting that GitHub URL and local plugin installs do not auto-update (`#2`, `#3`).
+- Expanded `.gitignore` to ignore `.env*`, build/packaging artifacts (`dist/`, `build/`, `*.egg-info/`), and test coverage/hypothesis caches.
+
+## [1.2.0] - 2026-11-28
+
+### Added
+
+- Added fail-closed `PreToolUse` (`^invoke_subagent$`) coercion and guard (`pre-tool-use-invoke-subagent` in `scripts/model_guard.py` and `hooks.json`) so subagent invocations—including Antigravity's built-in `browser` subagent, whose default prompt passes `Model: "flash"`—are transparently coerced to `Model: "inherit"` (supporting both single-call top-level `Model` and batched `Subagents` arrays), while invalid, wrong-cased, or unrecognized values fail closed with `{"decision":"deny"}` (`#1`).
+- Expanded unit, POSIX `/bin/sh` contract, and isolated live `agy -p` E2E tests covering `^invoke_subagent$` coercion and fail-closed boundaries (`#1`).
+
+### Changed
+
+- Updated `rules/AGENTS.md`, `README.md`, `Makefile`, and `.github/workflows/ci.yml` to document and exercise the `^invoke_subagent$` hook (`#1`).
+
+### Security
+
+- Tightened temporary file mode defaults in test helpers to `0o600` and enabled GitHub CodeQL Default Setup (`python` and `actions`) with 0 open alerts (`#1`).
+
+## [1.1.0] - 2026-11-27
+
+### Added
+
+- Added transparent, atomic, race-safe, non-overwriting first-run config bootstrap from the single bundled seed `scripts/default_config.json` (`{"model": "gemini-4-neon", "effort": "xhigh"}`), creating `~/.config/single-agy-model/config.json` with mode `0600` via `os.lstat`, `O_DIRECTORY | O_NOFOLLOW`, `O_CREAT | O_EXCL | O_NOFOLLOW`, and `os.link`.
+- Added fail-closed `SessionStart` lifecycle hook in `hooks.json` and `scripts/model_guard.py` emitting `{}` on success or an `errorMessage` step on bootstrap/validation failure.
+- Added concurrency, symlink, read-only directory, and broken-seed security tests plus expanded isolated live `agy -p` E2E coverage.
+
+### Changed
+
+- Updated `README.md`, `rules/AGENTS.md`, `Makefile`, and `.github/workflows/ci.yml` to document the 1-step zero-config install flow and the delete-to-reseed tradeoff.
+
+## [1.0.1] - 2026-11-27
+
+### Changed
+
+- Expanded `README.md` with `agy models` slug discovery, `/model` CLI alignment, repository layout, invariants, disposable-venv local verification, and SemVer release steps.
+- Clarified in `README.md` that Orchestrator models resolve at runtime to separate planner and executor model slugs and therefore cannot satisfy a single-model lock.
+- Replaced hardcoded `1.0.0` version check in `tests/test_hooks_contract.py` with SemVer validation and `plugin.json`/`pyproject.toml` version-sync verification.
+
+## [1.0.0] - 2026-11-27
+
+### Added
+
+- Initial release of `single-agy-model`, an Antigravity plugin enforcing one locally configured model and effort from `${XDG_CONFIG_HOME}/single-agy-model/config.json` (or `~/.config/single-agy-model/config.json`) via zero-dependency Python 3.9+ stdlib hooks (`scripts/model_guard.py`) and POSIX `sh` `|| printf` fail-closed wrappers (`hooks.json`).
+- Implemented fail-closed `PreInvocation` enforcement (terminating mismatched models, efforts, Orchestrator models, or invalid configs/inputs before inference with 0 tokens) and `PreToolUse` (`^swarm$`) model enforcement.
+- Added `plugin.json`, `rules/AGENTS.md`, `assets/logo.svg`, `Makefile`, `pyproject.toml`, matrix CI (`.github/workflows/ci.yml`), and unit, contract, and opt-in isolated E2E test suites.
+
+### Security
+
+- Hardened `HOME` and `XDG_CONFIG_HOME` validation against empty/relative/NUL paths, added `MAX_JSON_NUMBER_CHARS` bounds against Python 3.9 quadratic integer parsing (CVE-2020-10735), bounded chunked stdin reads across short reads, duplicate JSON key rejection, and `O_NONBLOCK` + `fstat` regular-file config checks.
+
+[Unreleased]: https://github.com/rbeauchamp/single-agy-model/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/rbeauchamp/single-agy-model/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/rbeauchamp/single-agy-model/compare/v1.0.1...v1.1.0
+[1.0.1]: https://github.com/rbeauchamp/single-agy-model/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/rbeauchamp/single-agy-model/releases/tag/v1.0.0
