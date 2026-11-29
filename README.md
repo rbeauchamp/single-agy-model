@@ -110,15 +110,74 @@ Enabling this plugin intentionally blocks every model invocation that does not m
 - **Invalid, broken, or unwritable configs still fail closed without overwriting:** An existing malformed JSON file, broken symlink, symlinked `single-agy-model` directory (when `config.json` is absent), non-regular file (directory or FIFO), oversized file (`>64 KiB`), invalid `HOME`, or read-only config directory is **never overwritten** and terminates every turn before inference.
 - **Orchestrator models are blocked:** Orchestrator selections (such as `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, and `gemini-pro-orchestrator-argon`) resolve at runtime to separate underlying planner and executor models (for example `gemini-4-neon-high` and `gemini-4-hydrogen-*`), so they cannot satisfy a single-model lock and are terminated before inference.
 - **Subagents & `/browser`:** Calls to `invoke_subagent`—including the `browser` subagent, which defaults to `Model: "flash"`—are automatically coerced to `Model: "inherit"` by the `PreToolUse` (`^invoke_subagent$`) hook so subagents run on your locked model instead of hitting a `PreInvocation` block. Any built-in or custom subagent or surface that still ignores `Model: "inherit"` and invokes another model tier is terminated before inference by `PreInvocation`. Configure custom subagents to inherit the parent model (`inherit`) and omit `model` (or pass the exact derived slug, not a display name) in `/swarm`.
+- **Native `/swarm` workers:** On Antigravity `1.5.20`, native `/swarm` worker conversations do not load plugin bundles (neither plugin hooks nor `rules/AGENTS.md`), even though coordinator `PreToolUse` (`^swarm$`) still gates coordinator-initiated `swarm{action:"add"}` and `swarm{action:"model"}` calls. Standalone workspace `.agents/hooks.json` hooks **do** fire and enforce inside `/swarm` workers; see [Native `/swarm` Workers](#native-swarm-workers) below if you use `/swarm`.
 - **CLI & App default model:** Set your saved CLI model via `/model` (or pass `--model <slug>`, e.g., `agy --model gemini-4-neon-xhigh`) and select the matching model in the Antigravity App model picker so default turns match your lock.
 
 ## Trusted Computing Base & Boundaries
 
 This plugin enforces model selection inside local Antigravity CLI, Antigravity App, and IDE sessions where it is installed and enabled:
 
+- **Native `/swarm` worker plugin omission (Antigravity host boundary):** Verified on Antigravity `1.5.20`, native `/swarm` worker conversations omit plugin bundles (both global `~/.gemini/config/plugins/*` and workspace `.agents/plugins/*`—zero plugin hooks, rules, or skills load in workers), whereas `invoke_subagent` subagents and top-level/coordinator sessions do load plugin hooks. Standalone workspace `.agents/hooks.json` hooks **do** fire and enforce inside `/swarm` workers; configure the workaround in [Native `/swarm` Workers](#native-swarm-workers) when hard worker-side enforcement is required.
 - **Remote Agents:** Sessions executed via `--remote-agent` run in a remote environment and are not governed unless both the plugin and its config file exist in that remote environment.
 - **External CLIs and network tools:** Antigravity lifecycle hooks govern Antigravity's own model invocations and `swarm` calls, not external binaries launched via terminal commands (such as `claude`, `codex`, or direct API `curl` requests). To also prevent the agent from invoking external model CLIs through terminal tools, add a deny permission rule such as `command(claude)` to your Antigravity **Deny** permission list in settings.
 - **Local workstation control:** Anyone (or any local process) with write access to `~/.config/single-agy-model/config.json`, `~/.gemini/config/plugins/`, or `~/.gemini/config/config.json` can change the lock or disable the plugin.
+
+### Native `/swarm` Workers
+
+Because Antigravity (`1.5.20`) omits plugin bundles inside native `/swarm` worker conversations, a worker that receives a host `[quota]` prompt and calls `swarm{action:"model"}` will bypass plugin-bundled hooks unless standalone workspace hooks are configured.
+
+Standalone workspace `.agents/hooks.json` hooks **do** load, fire, and enforce `SessionStart`, `PreInvocation`, and `PreToolUse` (`^swarm$` and `^invoke_subagent$`) inside native `/swarm` workers with the exact same hook payload schema as top-level sessions. (Antigravity also documents global standalone `~/.gemini/config/hooks.json`, though only workspace `.agents/hooks.json` has been empirically verified inside native `/swarm` workers.)
+
+> [!NOTE]
+> **Worker `PreInvocation` retry behavior:** When `PreInvocation` returns `"terminationBehavior": "terminate"` inside a native `/swarm` worker, Antigravity blocks inference with zero tokens and zero model calls, but the swarm runner continues retrying `PreInvocation` while the worker remains active. Keeping `PreToolUse` (`^swarm$`) enabled alongside `PreInvocation` cleanly denies worker-initiated `swarm{action:"model"}` calls before a worker can switch models, while `PreInvocation` remains the zero-token backstop.
+
+To enforce `single-agy-model` inside native `/swarm` workers for a workspace when the plugin is installed globally, merge the `"single-agy-model-guard"` entry below into `<workspace>/.agents/hooks.json`:
+
+```json
+{
+  "single-agy-model-guard": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "case \"${HOME:-}\" in /*) if [ -x /usr/bin/python3 ]; then p=/usr/bin/python3; else p=python3; fi; \"$p\" -I \"$HOME/.gemini/config/plugins/single-agy-model/scripts/model_guard.py\" session-start ;; *) false ;; esac || printf '%s\\n' '{\"injectSteps\":[{\"errorMessage\":{\"userMessage\":\"Blocked by single-agy-model: guard script failed to execute; failing closed.\"}}]}'",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "case \"${HOME:-}\" in /*) if [ -x /usr/bin/python3 ]; then p=/usr/bin/python3; else p=python3; fi; \"$p\" -I \"$HOME/.gemini/config/plugins/single-agy-model/scripts/model_guard.py\" pre-invocation ;; *) false ;; esac || printf '%s\\n' '{\"injectSteps\":[{\"errorMessage\":{\"userMessage\":\"Blocked by single-agy-model: guard script failed to execute; failing closed.\"}}],\"terminationBehavior\":\"terminate\"}'",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^swarm$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "case \"${HOME:-}\" in /*) if [ -x /usr/bin/python3 ]; then p=/usr/bin/python3; else p=python3; fi; \"$p\" -I \"$HOME/.gemini/config/plugins/single-agy-model/scripts/model_guard.py\" pre-tool-use-swarm ;; *) false ;; esac || printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"Blocked by single-agy-model: guard script failed to execute; failing closed.\"}'",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "^invoke_subagent$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "case \"${HOME:-}\" in /*) if [ -x /usr/bin/python3 ]; then p=/usr/bin/python3; else p=python3; fi; \"$p\" -I \"$HOME/.gemini/config/plugins/single-agy-model/scripts/model_guard.py\" pre-tool-use-invoke-subagent ;; *) false ;; esac || printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"Blocked by single-agy-model: guard script failed to execute; failing closed.\"}'",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+If the plugin is installed in the workspace at `<workspace>/.agents/plugins/single-agy-model/` instead of globally, invoke `./plugins/single-agy-model/scripts/model_guard.py` directly (hooks in `.agents/hooks.json` run with `.agents/` as their working directory). Because Antigravity also omits `rules/AGENTS.md` inside `/swarm` workers, coordinators should still state the single-model rule explicitly in worker briefs.
 
 ## Development, Maintenance & Releases
 

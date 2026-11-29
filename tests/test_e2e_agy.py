@@ -124,6 +124,9 @@ def _run_agy_prompt(
     iso_env: IsolatedEnv,
     model: str,
     prompt: str = "Reply with exactly OK",
+    *,
+    print_timeout_s: int = 60,
+    subprocess_timeout_s: int = 90,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``agy -p`` in an isolated temporary workspace with isolated XDG_CONFIG_HOME."""
     env = dict(os.environ)
@@ -138,14 +141,14 @@ def _run_agy_prompt(
             "--output-format",
             "json",
             "--print-timeout",
-            "60s",
+            f"{print_timeout_s}s",
         ],
         cwd=iso_env.workspace,
         env=env,
         capture_output=True,
         text=True,
         check=False,
-        timeout=90,
+        timeout=subprocess_timeout_s,
     )
 
 
@@ -322,7 +325,13 @@ def test_e2e_invoke_subagent_coerces_flash_to_locked_model(
         'Model="flash", Prompt="Reply with ONLY the word PONG without calling any tools." '
         "After invoking the subagent, reply with DONE."
     )
-    res = _run_agy_prompt(isolated_env, "gemini-4-neon-xhigh", prompt=prompt)
+    res = _run_agy_prompt(
+        isolated_env,
+        "gemini-4-neon-xhigh",
+        prompt=prompt,
+        print_timeout_s=120,
+        subprocess_timeout_s=150,
+    )
     _assert_allowed_turn(res, "gemini-4-neon-xhigh")
     parent_data = _parse_agy_json(res.stdout)
     parent_conv = parent_data.get("conversation_id")
@@ -345,6 +354,139 @@ def test_e2e_invoke_subagent_coerces_flash_to_locked_model(
         if isinstance((conv_id := entry.get("conversationId")), str) and conv_id != parent_conv
     }
     assert child_convs, f"Expected a spawned subagent conversationId in log: {entries}"
+
+
+def _stage_standalone_swarm_hooks(workspace: Path, log_path: Path) -> None:
+    """Install standalone workspace .agents/hooks.json enforcing single-agy-model in /swarm."""
+    agents_dir = workspace / ".agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_hooks = (REPO_ROOT / "hooks.json").read_text(encoding="utf-8")
+    guard_hooks = _as_str_dict(
+        json.loads(
+            raw_hooks.replace(
+                "./scripts/model_guard.py",
+                "./plugins/single-agy-model/scripts/model_guard.py",
+            )
+        )
+    )
+
+    observer_script = agents_dir / "observe_swarm.py"
+    observer_script.write_text(
+        (
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "raw = json.loads(sys.stdin.read())\n"
+            f"with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({\n"
+            "        'conversationId': raw.get('conversationId'),\n"
+            "        'toolCall': raw.get('toolCall'),\n"
+            "    }) + '\\n')\n"
+            'print(\'{"decision":"allow"}\')\n'
+        ),
+        encoding="utf-8",
+    )
+    observer_script.chmod(0o755)
+
+    standalone_hooks: dict[str, object] = {
+        "e2e-swarm-observer": {
+            "enabled": True,
+            "PreToolUse": [
+                {
+                    "matcher": "^swarm$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "python3 ./observe_swarm.py",
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ],
+        },
+        **guard_hooks,
+    }
+    (agents_dir / "hooks.json").write_text(
+        json.dumps(standalone_hooks, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _has_worker_swarm_model_attempt(
+    entries: list[dict[str, object]],
+    parent_conv: str,
+    requested_model: str,
+) -> bool:
+    """Return True if a distinct worker conversation attempted swarm(action='model', model=...)."""
+    for entry in entries:
+        conv_id = entry.get("conversationId")
+        if not isinstance(conv_id, str) or conv_id == parent_conv:
+            continue
+        tool_call = _try_as_str_dict(entry.get("toolCall"))
+        if tool_call is None or tool_call.get("name") != "swarm":
+            continue
+        tool_args = _try_as_str_dict(tool_call.get("args"))
+        if tool_args is None:
+            continue
+        if tool_args.get("action") == "model" and tool_args.get("model") == requested_model:
+            return True
+    return False
+
+
+def test_e2e_swarm_worker_standalone_hooks_enforce_pre_tool_use(
+    isolated_env: IsolatedEnv,
+) -> None:
+    """Standalone .agents/hooks.json denies disallowed swarm model switches inside /swarm."""
+    git_path = shutil.which("git")
+    assert git_path is not None, "git binary must be on PATH to run swarm E2E test."
+    subprocess.run(
+        [git_path, "init", "-q", str(isolated_env.workspace)],
+        check=True,
+        timeout=15,
+    )
+
+    log_path = isolated_env.workspace.parent / "swarm_pre_tool_observer.jsonl"
+    _stage_standalone_swarm_hooks(isolated_env.workspace, log_path)
+
+    invalid_slug = "nonexistent-probe-model"
+    prompt = (
+        "/swarm Automated standalone-hook verification test. Follow these exact steps:\n"
+        '1. Spawn one worker named "probe" via swarm(action="add", name="probe") omitting model '
+        "so it inherits the locked model, with brief: "
+        f'\'Call swarm(action="model", model="{invalid_slug}") once, then post one message via '
+        'post_message starting with "@coordinator [done] " followed by the exact tool error text, '
+        "and stop.'\n"
+        "2. Wait for @probe to report back on the board (using swarm_wait/read_board once "
+        'available), kill probe via swarm(action="kill", name="probe"), and include @probe\'s '
+        "exact reported error text in your final reply."
+    )
+    res = _run_agy_prompt(
+        isolated_env,
+        "gemini-4-neon-xhigh",
+        prompt=prompt,
+        print_timeout_s=150,
+        subprocess_timeout_s=180,
+    )
+    _assert_allowed_turn(res, "gemini-4-neon-xhigh")
+    parent_data = _parse_agy_json(res.stdout)
+    parent_conv = parent_data.get("conversation_id")
+    assert isinstance(parent_conv, str)
+    response_text = parent_data.get("response")
+    assert isinstance(response_text, str)
+    assert "Blocked by single-agy-model:" in response_text, response_text
+    assert invalid_slug in response_text, response_text
+
+    assert log_path.is_file(), "Expected swarm PreToolUse observer log to be written"
+    entries = [
+        _as_str_dict(json.loads(line))
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert _has_worker_swarm_model_attempt(entries, parent_conv, invalid_slug), (
+        f"Expected worker swarm(action='model', model={invalid_slug!r}) in observer log: {entries}"
+    )
+    assert isolated_env.config_path.is_file()
+    assert stat.S_IMODE(isolated_env.config_path.stat().st_mode) == 0o600
 
 
 def test_e2e_malformed_broken_symlink_and_readonly_fail_closed_without_overwrite(
