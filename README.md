@@ -207,7 +207,7 @@ If the plugin is installed in the workspace at `<workspace>/.agents/plugins/sing
 
 ### Local verification
 
-Create a disposable virtual environment (so system/Homebrew Python stays untouched), install dev tools, and run all static, unit, contract, and isolated E2E checks:
+Create a disposable Python 3.10+ virtual environment (so system/Homebrew Python stays untouched), install dev tools, and run all static, unit, contract, and isolated E2E checks:
 
 ```sh
 tmpdir=$(mktemp -d)
@@ -226,7 +226,7 @@ make clean
 
 ### Versioning & releasing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-reviews--releases) for the Semantic Versioning, [CHANGELOG.md](CHANGELOG.md), and signed-tag release procedure ([`.github/workflows/release.yml`](.github/workflows/release.yml)), and [GOVERNANCE.md](GOVERNANCE.md#branch-protection--release-authority) for release authority.
+See [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-reviews--releases) for the Semantic Versioning, [CHANGELOG.md](CHANGELOG.md), and signed-tag release procedure ([`.github/workflows/release.yml`](.github/workflows/release.yml)), [SECURITY.md](SECURITY.md#release-verification--updates) for local release verification, and [GOVERNANCE.md](GOVERNANCE.md#branch-protection--release-authority) for release authority.
 
 ## Community, Support & Security
 

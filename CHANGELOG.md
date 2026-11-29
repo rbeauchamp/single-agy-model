@@ -13,12 +13,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added repository governance and community stewardship documentation: `GOVERNANCE.md`, `SUPPORT.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.github/CODEOWNERS`, `.github/pull_request_template.md`, `.github/release.yml`, and structured YAML issue templates under `.github/ISSUE_TEMPLATE/` (`#5`, and community stewardship follow-up).
 - Added `.no-mistakes.yaml`, `.github/dependabot.yml` (`github-actions`), `.github/workflows/auto-assign-issue.yml`, `.github/workflows/release.yml` (verified signed-tag GitHub Release automation), and `workflow_call` support in `.github/workflows/ci.yml` (`#5`).
 - Added standalone workspace `.agents/hooks.json` workaround documentation in `README.md` and an isolated live `agy -p` E2E test (`test_e2e_swarm_worker_standalone_hooks_enforce_pre_tool_use`) verifying worker-side `PreToolUse` (`^swarm$`) enforcement (`#6`).
+- Added hash-pinned development requirements (`requirements/dev-test.txt` for Python 3.9+ `pytest` and `requirements/dev-lint.txt` for Python 3.10+ linters and type checkers) installed via `pip --require-hashes` across `.github/workflows/ci.yml`, `.no-mistakes.yaml`, `CONTRIBUTING.md`, and `README.md`.
+- Added the `lint-workflows` CI job in `.github/workflows/ci.yml` running SHA-256-verified `actionlint` (`1.7.12` with `shellcheck`) and SHA-pinned `zizmor` (`1.33.1`), plus the OpenSSF Scorecard workflow (`.github/workflows/scorecard.yml`) and Scorecard badge in `README.md`.
 
 ### Changed
 
 - Updated `rules/AGENTS.md` and `SECURITY.md` to document Antigravity `1.5.20`'s omission of plugin bundles inside native `/swarm` worker conversations, require coordinators to instruct workers never to switch models, and point to the standalone `.agents/hooks.json` guard (`#6`).
 - Documented manual plugin updating (`agy plugin uninstall single-agy-model && agy plugin install https://github.com/rbeauchamp/single-agy-model`) as a copyable shell snippet in `README.md`, noting that GitHub URL and local plugin installs do not auto-update (`#2`, `#3`).
 - Expanded `.gitignore` to ignore `.env*`, build/packaging artifacts (`dist/`, `build/`, `*.egg-info/`), and test coverage/hypothesis caches.
+
+### Security
+
+- Expanded `SECURITY.md` with a Supported Versions table (`>= 1.2.x` / `main`), non-binding best-effort response and coordinated-disclosure targets, good-faith Safe Harbor, an AI-generated report proof-of-concept quality bar, and local release verification commands (`git tag -v`, `sha256sum -c SHA256SUMS.txt`, `gh attestation verify`).
+- Hardened `.github/workflows/release.yml` with release concurrency, minimal permissions, deterministic distributable archive packaging (`single-agy-model-vX.Y.Z.tar.gz`) with `SHA256SUMS.txt`, and SLSA build provenance attestation (`actions/attest-build-provenance`).
+- Hardened `.github/workflows/ci.yml` (step `env:` isolation and `HOMEBREW_NO_AUTO_UPDATE=1` on the macOS `shellcheck` fallback), `.github/workflows/auto-assign-issue.yml` (per-issue concurrency and runner-provided `GITHUB_REPOSITORY`), and `.github/dependabot.yml` (7-day cooldown, minor/patch grouping, labels, reviewers, PR limits, and `/requirements` `pip` updates).
 
 ## [1.2.0] - 2026-11-28
 
