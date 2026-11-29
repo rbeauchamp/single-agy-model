@@ -11,12 +11,9 @@ Report security vulnerabilities or guard bypasses privately through [SECURITY.md
 
 ## Core Plugin & Security Invariants
 
-Preserve every invariant documented in [README.md](README.md#invariants-to-preserve-when-enhancing):
+Preserve the bundled-seed, fail-closed `hooks.json`, and filesystem/parser security invariants documented in [README.md](README.md#invariants-to-preserve-when-enhancing), along with these contributor requirements:
 
 - **Python 3.9+ stdlib-only guard:** `scripts/model_guard.py` stays mode `0755`, imports only Python 3.9 standard-library modules, and runs cleanly under `/usr/bin/python3 -I`.
-- **Single bundled seed, zero hardcoded defaults:** Keep the initial seed exclusively in `scripts/default_config.json` (parsed by the same strict config validator as user configs). Never embed default model or effort strings in `scripts/model_guard.py`, `hooks.json`, `plugin.json`, or `rules/AGENTS.md`.
-- **Fail-closed root `hooks.json`:** Keep `hooks.json` at the repository root using relative `./scripts/model_guard.py` (never `${PLUGIN_ROOT}`), exact `^swarm$` and `^invoke_subagent$` matchers, and POSIX `sh` `|| printf` fail-closed fallbacks emitting exit `0` JSON (non-zero hook exits fail open in Antigravity).
-- **Config, filesystem, and parser boundaries:** Preserve absolute, NUL-free `HOME`/`XDG_CONFIG_HOME` checks, `os.lstat` non-clobber checks, `O_DIRECTORY | O_NOFOLLOW` + `O_CREAT | O_EXCL` (`0o600`) + `os.link` atomic bootstrap, `O_NONBLOCK` + `fstat` regular-file config reads, bounded chunked stdin reads, `MAX_JSON_NUMBER_CHARS` protection, closed duplicate-free JSON schema validation, and `"decision": "allow"` (never `"auto_approve"`).
 - **Manifest and portable-path hygiene:** Keep `"version"` identical in `plugin.json` and `pyproject.toml`, restrict `plugin.json` to supported Antigravity schema keys, and keep all tracked files free of hardcoded user home directory paths, private identifiers, and secrets.
 - **Host isolation during development:** Never edit `~/.gemini/config/plugins/single-agy-model/` directly as a substitute for repository work, and never read or mutate `~/.config/single-agy-model/config.json` in tests or repo scripts; use disposable temporary directories and `XDG_CONFIG_HOME`.
 
@@ -33,7 +30,7 @@ rm -rf "$tmpdir"
 make clean
 ```
 
-`make check` runs `ruff check .`, `ruff format --check .`, `mypy` (`--strict`), `basedpyright` (`strict`), `pytest -m "not e2e" -v`, `/usr/bin/python3 -I` guard smoke checks, `shellcheck -s sh` across every `hooks.json` command, and `agy plugin validate --strict .`. For changes affecting runtime hook behavior or Antigravity integration, also run `PATH="$tmpdir/venv/bin:$PATH" make test-e2e` (isolated `AGY_E2E=1` live `agy -p` suite).
+`make check` runs `ruff check .`, `ruff format --check .`, `mypy` (`--strict`), `basedpyright` (`strict`), `pytest -m "not e2e" -v`, `/usr/bin/python3 -I` guard smoke checks, `shellcheck -s sh` across every `hooks.json` command, and `agy plugin validate --strict .`. For changes affecting runtime hook behavior or Antigravity integration, also run `PATH="$tmpdir/venv/bin:$PATH" make test-e2e` (isolated `AGY_E2E=1` live `agy -p` suite) before removing `"$tmpdir"`.
 
 ## Pull Requests, Reviews & Releases
 

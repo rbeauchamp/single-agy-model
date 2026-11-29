@@ -134,7 +134,7 @@ This plugin enforces model selection inside local Antigravity CLI, Antigravity A
 | `assets/logo.svg` | Square high-contrast plugin icon (`viewBox >= 128x128`). |
 | `pyproject.toml` & `Makefile` | Strict `ruff` (`ALL`), `mypy --strict`, `basedpyright` (`strict`), `pytest`, `shellcheck`, and `agy plugin validate --strict`. |
 | `tests/` | Unit/security tests (`test_model_guard.py`), `hooks.json` shell & hygiene contract tests (`test_hooks_contract.py`), and isolated live `agy -p` E2E tests (`test_e2e_agy.py`). |
-| `.github/workflows/ci.yml` | Matrix CI on `ubuntu-24.04` and `macos-latest` across Python `3.9` and `3.12`. |
+| `.github/workflows/` | Matrix CI (`ci.yml` on `ubuntu-24.04` and `macos-latest` across Python `3.9` and `3.12`), signed-tag GitHub Releases (`release.yml`), and issue triage (`auto-assign-issue.yml`). |
 
 ### Invariants to preserve when enhancing
 
