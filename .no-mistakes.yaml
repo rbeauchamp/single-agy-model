@@ -16,7 +16,7 @@ commands:
         python3 -m venv .venv
       fi
       if [ ! -x .venv/bin/ruff ] || [ ! -x .venv/bin/mypy ] || [ ! -x .venv/bin/basedpyright ] || [ ! -x .venv/bin/pytest ]; then
-        .venv/bin/pip install --quiet --disable-pip-version-check ruff mypy basedpyright pytest
+        .venv/bin/pip install --quiet --disable-pip-version-check --require-hashes -r requirements/dev-test.txt -r requirements/dev-lint.txt
       fi
     fi
   lint: |

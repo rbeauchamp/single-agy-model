@@ -1,8 +1,9 @@
 # Publishes a GitHub Release when a v* tag is pushed, after the tag passes the full CI
 # workflow (.github/workflows/ci.yml), canonical SemVer + exact version matching against
 # both plugin.json and pyproject.toml, origin/main ancestry verification, exact remote tag
-# binding, and GitHub-verified annotated tag signature + signed tag-name binding on
-# ubuntu-24.04. Preventing tag updates or deletions between verification and publication
+# binding, GitHub-verified annotated tag signature + signed tag-name binding, deterministic
+# distributable archive packaging with SHA256SUMS.txt, and SLSA build provenance attestation
+# on ubuntu-24.04. Preventing tag updates or deletions between verification and publication
 # relies on the active `release-tags` GitHub repository ruleset protecting refs/tags/v*.
 name: Release
 
@@ -11,13 +12,18 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
 
 jobs:
   verify-ci:
     name: Verify CI
-    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] — actionlint 1.7.12 requires ./ syntax
 
   publish-release:
     name: Publish GitHub Release
@@ -26,6 +32,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,7 +84,8 @@ jobs:
             git update-ref --no-deref refs/remotes/origin/main "$MAIN_COMMIT"
           fi
 
-      - name: Verify SemVer, manifest/pyproject versions, signed tag, and publish GitHub Release
+      - name: Verify SemVer, manifest/pyproject versions, signed tag, and package release assets
+        id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -234,4 +243,103 @@ jobs:
           if not payload.startswith(expected_prefix):
               raise SystemExit(f"Verified signature payload for {tag_oid} does not match fetched tag headers")
           ' <<<"$TAG_API_JSON"
-          gh release create "$TAG" --repo "${GITHUB_REPOSITORY}" --title "$TAG" --generate-notes --verify-tag
+
+          DIST_DIR="${RUNNER_TEMP}/release-dist"
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+          TAG="$TAG" DIST_DIR="$DIST_DIR" python3 - <<'PY'
+          import gzip
+          import hashlib
+          import io
+          import os
+          import stat
+          import subprocess
+          import tarfile
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          dist_dir = Path(os.environ["DIST_DIR"])
+          distributable_files = ("plugin.json", "hooks.json", "README.md", "LICENSE")
+          distributable_dirs = ("assets", "rules", "scripts")
+
+          commit_epoch = int(
+              subprocess.check_output(["git", "log", "-1", "--format=%ct", "HEAD"], text=True).strip()
+          )
+          ls_out = subprocess.check_output(
+              ["git", "ls-files", "-z", "--", *distributable_files, *distributable_dirs]
+          )
+          tracked = sorted(p.decode("utf-8") for p in ls_out.split(b"\0") if p)
+          for required in distributable_files:
+              if required not in tracked:
+                  raise SystemExit(f"Missing required distributable file in git tree: {required}")
+
+          prefix = f"single-agy-model-{tag}"
+          archive_name = f"{prefix}.tar.gz"
+          archive_path = dist_dir / archive_name
+
+          with open(archive_path, "wb") as raw_fh:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+                  with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                      added_dirs: set[str] = set()
+                      for rel in tracked:
+                          p = Path(rel)
+                          st = p.lstat()
+                          if not stat.S_ISREG(st.st_mode):
+                              raise SystemExit(f"Distributable entry {rel!r} is not a regular file")
+                          parts = p.parts[:-1]
+                          for idx in range(len(parts) + 1):
+                              dir_rel = "/".join((prefix, *parts[:idx]))
+                              if dir_rel not in added_dirs:
+                                  d_info = tarfile.TarInfo(name=dir_rel)
+                                  d_info.type = tarfile.DIRTYPE
+                                  d_info.mode = 0o755
+                                  d_info.mtime = commit_epoch
+                                  d_info.uid = 0
+                                  d_info.gid = 0
+                                  d_info.uname = ""
+                                  d_info.gname = ""
+                                  tf.addfile(d_info)
+                                  added_dirs.add(dir_rel)
+                          content = p.read_bytes()
+                          f_info = tarfile.TarInfo(name=f"{prefix}/{rel}")
+                          f_info.size = len(content)
+                          f_info.mode = 0o755 if (st.st_mode & stat.S_IXUSR) else 0o644
+                          f_info.mtime = commit_epoch
+                          f_info.uid = 0
+                          f_info.gid = 0
+                          f_info.uname = ""
+                          f_info.gname = ""
+                          tf.addfile(f_info, io.BytesIO(content))
+
+          digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+          checksums_path = dist_dir / "SHA256SUMS.txt"
+          checksums_path.write_text(f"{digest}  {archive_name}\n", encoding="utf-8")
+          PY
+          (cd "$DIST_DIR" && sha256sum -c SHA256SUMS.txt)
+          {
+            echo "tag=${TAG}"
+            echo "archive_path=${DIST_DIR}/single-agy-model-${TAG}.tar.gz"
+            echo "checksums_path=${DIST_DIR}/SHA256SUMS.txt"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Attest SLSA build provenance for release archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.prepare.outputs.archive_path }}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+          ARCHIVE_PATH: ${{ steps.prepare.outputs.archive_path }}
+          CHECKSUMS_PATH: ${{ steps.prepare.outputs.checksums_path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            "$ARCHIVE_PATH" \
+            "$CHECKSUMS_PATH" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "$TAG" \
+            --generate-notes \
+            --verify-tag

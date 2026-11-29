@@ -1,6 +1,6 @@
 # Single AGY Model
 
-[![CI](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml/badge.svg)](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/rbeauchamp/single-agy-model)](https://github.com/rbeauchamp/single-agy-model/releases) [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](#invariants-to-preserve-when-enhancing) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml/badge.svg)](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/rbeauchamp/single-agy-model/badge)](https://scorecard.dev/viewer/?uri=github.com/rbeauchamp/single-agy-model) [![Latest Release](https://img.shields.io/github/v/release/rbeauchamp/single-agy-model)](https://github.com/rbeauchamp/single-agy-model/releases) [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](#invariants-to-preserve-when-enhancing) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 An Antigravity plugin that strictly enforces **one locally configured model and reasoning effort** across Antigravity CLI (`agy`), Antigravity App, and IDE sessions. Installation takes **1 command** with zero manual config creation: on first run, the plugin automatically creates `~/.config/single-agy-model/config.json` from its bundled initial seed (`{"model": "gemini-4-neon", "effort": "xhigh"}`), and any later edit to that single local SSOT file takes effect immediately on the next turn without releasing, reinstalling, or restarting anything.
 
@@ -194,8 +194,9 @@ If the plugin is installed in the workspace at `<workspace>/.agents/plugins/sing
 | `rules/AGENTS.md` | Always-on plugin rule (plain Markdown, no YAML frontmatter). |
 | `assets/logo.svg` | Square high-contrast plugin icon (`viewBox >= 128x128`). |
 | `pyproject.toml` & `Makefile` | Strict `ruff` (`ALL`), `mypy --strict`, `basedpyright` (`strict`), `pytest`, `shellcheck`, and `agy plugin validate --strict`. |
+| `requirements/` | Hash-pinned development dependencies (`dev-test.txt` for Python 3.9+ `pytest`, `dev-lint.txt` for Python 3.10+ linters/type checkers) installed via `pip --require-hashes`. |
 | `tests/` | Unit/security tests (`test_model_guard.py`), `hooks.json` shell & hygiene contract tests (`test_hooks_contract.py`), and isolated live `agy -p` E2E tests (`test_e2e_agy.py`). |
-| `.github/workflows/` | Matrix CI (`ci.yml` on `ubuntu-24.04` and `macos-latest` across Python `3.9` and `3.12`), signed-tag GitHub Releases (`release.yml`), and issue triage (`auto-assign-issue.yml`). |
+| `.github/workflows/` | Matrix CI and `lint-workflows` (`ci.yml`), signed-tag GitHub Releases with SLSA provenance (`release.yml`), OpenSSF Scorecard (`scorecard.yml`), and issue triage (`auto-assign-issue.yml`). |
 
 ### Invariants to preserve when enhancing
 
@@ -211,8 +212,7 @@ Create a disposable virtual environment (so system/Homebrew Python stays untouch
 ```sh
 tmpdir=$(mktemp -d)
 python3 -m venv "$tmpdir/venv"
-"$tmpdir/venv/bin/pip" install --upgrade pip
-"$tmpdir/venv/bin/pip" install ruff mypy basedpyright pytest
+"$tmpdir/venv/bin/pip" install --disable-pip-version-check --require-hashes -r requirements/dev-test.txt -r requirements/dev-lint.txt
 
 # Static checks, strict typing, unit & POSIX sh contract tests, and agy plugin validate --strict
 PATH="$tmpdir/venv/bin:$PATH" make check
