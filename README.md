@@ -166,9 +166,9 @@ make clean
 ### Versioning & releasing
 
 1. Bump `"version"` in **both** `plugin.json` and `pyproject.toml` following Semantic Versioning (`fix` → patch, `feat` → minor, breaking change → major); `tests/test_hooks_contract.py` verifies they stay in sync.
-2. Run `make check` and `make test-e2e` cleanly, then commit with Conventional Commits (`type(scope): summary`) and push to `main`.
+2. Run `make check` and `make test-e2e` cleanly, open a pull request with Conventional Commits (`type(scope): summary`) following [CONTRIBUTING.md](CONTRIBUTING.md), and squash-merge to `main` after peer review and required CI checks pass.
 3. Confirm GitHub Actions CI passes across all matrix legs on `main`.
-4. Create a signed tag (`git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`), publish a GitHub Release (`gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."`), and verify remote strict validation (`agy plugin validate --strict https://github.com/rbeauchamp/single-agy-model`).
+4. Push a GPG-signed annotated tag (`git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`). Pushing `v*` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which re-runs `.github/workflows/ci.yml`, verifies tag signature, `origin/main` ancestry, and `plugin.json`/`pyproject.toml` version parity, and publishes the GitHub Release; afterward verify remote strict validation (`agy plugin validate --strict https://github.com/rbeauchamp/single-agy-model`).
 
 ## License
 

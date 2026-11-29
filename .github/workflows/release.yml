@@ -1,0 +1,237 @@
+# Publishes a GitHub Release when a v* tag is pushed, after the tag passes the full CI
+# workflow (.github/workflows/ci.yml), canonical SemVer + exact version matching against
+# both plugin.json and pyproject.toml, origin/main ancestry verification, exact remote tag
+# binding, and GitHub-verified annotated tag signature + signed tag-name binding on
+# ubuntu-24.04. Preventing tag updates or deletions between verification and publication
+# relies on the active `release-tags` GitHub repository ruleset protecting refs/tags/v*.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-ci:
+    name: Verify CI
+    uses: ./.github/workflows/ci.yml
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: verify-ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Ensure refs/remotes/origin/main exists for ancestry check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0=credential.helper
+          export GIT_CONFIG_VALUE_0=
+          export GIT_CONFIG_KEY_1=credential.https://github.com.helper
+          export GIT_CONFIG_VALUE_1='!gh auth git-credential'
+          if ! git show-ref --verify --quiet refs/remotes/origin/main || ! git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' >/dev/null; then
+            LS_REMOTE_OUT="$(git ls-remote --heads --refs origin refs/heads/main)"
+            MAIN_OID=""
+            MAIN_COUNT=0
+            while IFS=$'\t' read -r oid ref; do
+              if [ "$ref" = "refs/heads/main" ]; then
+                MAIN_OID="$oid"
+                MAIN_COUNT=$((MAIN_COUNT + 1))
+              fi
+            done <<< "$LS_REMOTE_OUT"
+            if [ "$MAIN_COUNT" -ne 1 ] || [ -z "$MAIN_OID" ]; then
+              echo "Expected unique refs/heads/main on origin" >&2
+              exit 1
+            fi
+            git fetch --no-tags origin refs/heads/main
+            FETCH_HEAD_PATH="$(git rev-parse --git-path FETCH_HEAD)"
+            if [ "$(wc -l < "$FETCH_HEAD_PATH")" -ne 1 ]; then
+              echo "Expected single entry in FETCH_HEAD for refs/heads/main" >&2
+              exit 1
+            fi
+            IFS= read -r FETCH_HEAD_LINE < "$FETCH_HEAD_PATH"
+            FETCH_OID="$(git rev-parse --verify FETCH_HEAD)"
+            EXPECTED_FETCH_PREFIX="${MAIN_OID}"$'\t\t'"branch 'main' of "
+            if [ "$FETCH_OID" != "$MAIN_OID" ] || [ "${FETCH_HEAD_LINE:0:${#EXPECTED_FETCH_PREFIX}}" != "$EXPECTED_FETCH_PREFIX" ]; then
+              echo "Fetched object did not resolve from exact refs/heads/main" >&2
+              exit 1
+            fi
+            MAIN_COMMIT="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+            git update-ref --no-deref refs/remotes/origin/main "$MAIN_COMMIT"
+          fi
+
+      - name: Verify SemVer, manifest/pyproject versions, signed tag, and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0=credential.helper
+          export GIT_CONFIG_VALUE_0=
+          export GIT_CONFIG_KEY_1=credential.https://github.com.helper
+          export GIT_CONFIG_VALUE_1='!gh auth git-credential'
+          TAG="${GITHUB_REF_NAME:-}"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ] || [ -z "$TAG" ] || [ -z "${GITHUB_SHA:-}" ]; then
+            echo "Expected tag push with GITHUB_REF_NAME and GITHUB_SHA set" >&2
+            exit 1
+          fi
+          TAG="$TAG" python3 - <<'PY'
+          import json
+          import os
+          import re
+          import tomllib
+
+          tag = os.environ["TAG"]
+          if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag, re.ASCII):
+              raise SystemExit(f"Expected canonical SemVer tag matching vMAJOR.MINOR.PATCH, got {tag!r}")
+          tag_version = tag[1:]
+
+          with open("plugin.json", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          if not isinstance(manifest, dict):
+              raise SystemExit("Expected JSON object in plugin.json")
+          plugin_version = manifest.get("version")
+          if not isinstance(plugin_version, str):
+              raise SystemExit(f"Expected string version in plugin.json, got {type(plugin_version).__name__}")
+          if plugin_version != tag_version:
+              raise SystemExit(f"Tag version {tag_version!r} does not match plugin.json version {plugin_version!r}")
+
+          with open("pyproject.toml", "rb") as fh:
+              pyproject = tomllib.load(fh)
+          project = pyproject.get("project")
+          if not isinstance(project, dict):
+              raise SystemExit("Expected [project] table in pyproject.toml")
+          pyproject_version = project.get("version")
+          if not isinstance(pyproject_version, str):
+              raise SystemExit(
+                  f"Expected string [project].version in pyproject.toml, got {type(pyproject_version).__name__}"
+              )
+          if pyproject_version != tag_version:
+              raise SystemExit(f"Tag version {tag_version!r} does not match pyproject.toml version {pyproject_version!r}")
+          PY
+          EXACT_REF="refs/tags/${TAG}"
+          if ! git check-ref-format "$EXACT_REF"; then
+            echo "Invalid tag ref format: ${EXACT_REF}" >&2
+            exit 1
+          fi
+          if [ "$HEAD_SHA" != "${GITHUB_SHA}" ]; then
+            echo "Expected tag checkout at ${GITHUB_SHA}, got HEAD=${HEAD_SHA}" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
+            echo "Tagged commit ${GITHUB_SHA} is not an ancestor of origin/main" >&2
+            exit 1
+          fi
+          LS_REMOTE_OUT="$(git ls-remote --tags --refs origin "$EXACT_REF")"
+          TAG_OID=""
+          TAG_COUNT=0
+          while IFS=$'\t' read -r oid ref; do
+            if [ "$ref" = "$EXACT_REF" ]; then
+              TAG_OID="$oid"
+              TAG_COUNT=$((TAG_COUNT + 1))
+            fi
+          done <<< "$LS_REMOTE_OUT"
+          if [ "$TAG_COUNT" -ne 1 ] || [ -z "$TAG_OID" ]; then
+            echo "Expected unique ${EXACT_REF} on origin" >&2
+            exit 1
+          fi
+          if [[ ! "$TAG_OID" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "Invalid remote tag object ID: ${TAG_OID}" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin "$EXACT_REF"
+          FETCH_HEAD_PATH="$(git rev-parse --git-path FETCH_HEAD)"
+          if [ "$(wc -l < "$FETCH_HEAD_PATH")" -ne 1 ]; then
+            echo "Expected single entry in FETCH_HEAD for ${EXACT_REF}" >&2
+            exit 1
+          fi
+          IFS= read -r FETCH_HEAD_LINE < "$FETCH_HEAD_PATH"
+          FETCH_OID="$(git rev-parse --verify FETCH_HEAD)"
+          EXPECTED_FETCH_PREFIX="${TAG_OID}"$'\t\t'"tag '${TAG}' of "
+          if [ "$FETCH_OID" != "$TAG_OID" ] || [ "${FETCH_HEAD_LINE:0:${#EXPECTED_FETCH_PREFIX}}" != "$EXPECTED_FETCH_PREFIX" ]; then
+            echo "Fetched object did not resolve from exact ${EXACT_REF}" >&2
+            exit 1
+          fi
+          TAG_TYPE="$(git cat-file -t "$TAG_OID")"
+          if [ "$TAG_TYPE" != "tag" ]; then
+            echo "Expected annotated tag object for ${EXACT_REF}, got ${TAG_TYPE}:${TAG_OID}" >&2
+            exit 1
+          fi
+          REMOTE_COMMIT="$(git rev-parse --verify "${TAG_OID}^{commit}")"
+          if [ "$REMOTE_COMMIT" != "${GITHUB_SHA}" ]; then
+            echo "Remote tag '${TAG}' resolves to commit:${REMOTE_COMMIT}, expected commit:${GITHUB_SHA}" >&2
+            exit 1
+          fi
+          TAG_API_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OID}")"
+          TAG_OID="$TAG_OID" TAG="$TAG" GITHUB_SHA="${GITHUB_SHA}" python3 -c '
+          import json
+          import os
+          import subprocess
+          import sys
+
+          tag_oid = os.environ["TAG_OID"]
+          tag = os.environ["TAG"]
+          github_sha = os.environ["GITHUB_SHA"]
+
+          raw_tag_bytes = subprocess.check_output(["git", "cat-file", "tag", tag_oid])
+          if b"\n\n" not in raw_tag_bytes:
+              raise SystemExit(f"Fetched tag object {tag_oid} is missing header/body separator")
+          raw_header_bytes = raw_tag_bytes.split(b"\n\n", 1)[0]
+          try:
+              raw_header_text = raw_header_bytes.decode("utf-8")
+          except UnicodeDecodeError as exc:
+              raise SystemExit(f"Fetched tag object {tag_oid} header is not valid UTF-8: {exc}") from exc
+          headers = raw_header_text.split("\n")
+          expected_headers = [
+              f"object {github_sha}",
+              "type commit",
+              f"tag {tag}",
+          ]
+          if headers[:3] != expected_headers:
+              raise SystemExit(f"Fetched tag object {tag_oid} headers {headers[:3]!r} do not match expected {expected_headers!r}")
+          for line in headers[3:]:
+              if line.startswith(("object ", "type ", "tag ")):
+                  raise SystemExit(f"Fetched tag object {tag_oid} contains duplicate core header: {line!r}")
+
+          data = json.load(sys.stdin)
+          if not isinstance(data, dict):
+              raise SystemExit("Expected JSON object from GitHub git tag API")
+          api_sha = data.get("sha")
+          if api_sha != tag_oid:
+              raise SystemExit(f"GitHub tag API sha {api_sha!r} does not match fetched tag {tag_oid!r}")
+          api_tag = data.get("tag")
+          if api_tag != tag:
+              raise SystemExit(f"GitHub tag API tag name {api_tag!r} does not match release tag {tag!r}")
+          obj = data.get("object")
+          if not isinstance(obj, dict) or obj.get("type") != "commit" or obj.get("sha") != github_sha:
+              raise SystemExit(f"GitHub tag API object {obj!r} does not bind directly to commit {github_sha!r}")
+          ver = data.get("verification")
+          if not isinstance(ver, dict) or ver.get("verified") is not True or ver.get("reason") != "valid":
+              raise SystemExit(f"Tag {tag!r} ({tag_oid}) signature is not verified by GitHub: {ver!r}")
+          payload = ver.get("payload")
+          if not isinstance(payload, str):
+              raise SystemExit(f"Tag {tag!r} ({tag_oid}) verification payload is missing")
+          expected_prefix = raw_header_text + "\n\n"
+          if not payload.startswith(expected_prefix):
+              raise SystemExit(f"Verified signature payload for {tag_oid} does not match fetched tag headers")
+          ' <<<"$TAG_API_JSON"
+          gh release create "$TAG" --repo "${GITHUB_REPOSITORY}" --title "$TAG" --generate-notes --verify-tag
