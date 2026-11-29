@@ -138,11 +138,25 @@ jobs:
           "${tmpdir}/actionlint" -shellcheck "$(command -v shellcheck)"
 
       - name: Run zizmor workflow security audit
-        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
-        with:
-          version: "1.33.1"
-          collect: all
-          strict-collection: true
-          online-audits: false
-          advanced-security: false
-          annotations: true
+        shell: bash
+        env:
+          ZIZMOR_VERSION: "1.33.1"
+          ZIZMOR_SHA256: "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43"
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          archive="zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          curl --disable --proto '=https' --tlsv1.2 --location --fail --silent --show-error --retry 3 \
+            --output "${tmpdir}/${archive}" \
+            "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/${archive}"
+          printf '%s  %s\n' "${ZIZMOR_SHA256}" "${tmpdir}/${archive}" | sha256sum -c -
+          tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}" zizmor
+          "${tmpdir}/zizmor" \
+            --persona=regular \
+            --format=github \
+            --collect=all \
+            --strict-collection \
+            --no-online-audits \
+            --color=always \
+            -- .

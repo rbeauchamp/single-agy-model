@@ -14,7 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added `.no-mistakes.yaml`, `.github/dependabot.yml` (`github-actions`), `.github/workflows/auto-assign-issue.yml`, `.github/workflows/release.yml` (verified signed-tag GitHub Release automation), and `workflow_call` support in `.github/workflows/ci.yml` (`#5`).
 - Added standalone workspace `.agents/hooks.json` workaround documentation in `README.md` and an isolated live `agy -p` E2E test (`test_e2e_swarm_worker_standalone_hooks_enforce_pre_tool_use`) verifying worker-side `PreToolUse` (`^swarm$`) enforcement (`#6`).
 - Added hash-pinned development requirements (`requirements/dev-test.txt` for Python 3.9+ `pytest` and `requirements/dev-lint.txt` for Python 3.10+ linters and type checkers) installed via `pip --require-hashes` across `.github/workflows/ci.yml`, `.no-mistakes.yaml`, `CONTRIBUTING.md`, and `README.md`.
-- Added the `lint-workflows` CI job in `.github/workflows/ci.yml` running SHA-256-verified `actionlint` (`1.7.12` with `shellcheck`) and SHA-pinned `zizmor` (`1.33.1`), plus the OpenSSF Scorecard workflow (`.github/workflows/scorecard.yml`) and Scorecard badge in `README.md`.
+- Added the `lint-workflows` CI job in `.github/workflows/ci.yml` running SHA-256-verified `actionlint` (`1.7.12` with `shellcheck`) and SHA-256-verified `zizmor` (`1.33.1`), plus the OpenSSF Scorecard workflow (`.github/workflows/scorecard.yml`) and Scorecard badge in `README.md`.
 
 ### Changed
 
