@@ -194,8 +194,9 @@ If the plugin is installed in the workspace at `<workspace>/.agents/plugins/sing
 | `rules/AGENTS.md` | Always-on plugin rule (plain Markdown, no YAML frontmatter). |
 | `assets/logo.svg` | Square high-contrast plugin icon (`viewBox >= 128x128`). |
 | `pyproject.toml` & `Makefile` | Strict `ruff` (`ALL`), `mypy --strict`, `basedpyright` (`strict`), `pytest`, `shellcheck`, and `agy plugin validate --strict`. |
+| `requirements/` | Hash-pinned development dependencies (`dev-test.txt` for Python 3.9+ `pytest`, `dev-lint.txt` for Python 3.10+ linters/type checkers) installed via `pip --require-hashes`. |
 | `tests/` | Unit/security tests (`test_model_guard.py`), `hooks.json` shell & hygiene contract tests (`test_hooks_contract.py`), and isolated live `agy -p` E2E tests (`test_e2e_agy.py`). |
-| `.github/workflows/` | Matrix CI (`ci.yml` on `ubuntu-24.04` and `macos-latest` across Python `3.9` and `3.12`), signed-tag GitHub Releases (`release.yml`), and issue triage (`auto-assign-issue.yml`). |
+| `.github/workflows/` | Matrix CI and `lint-workflows` (`ci.yml`), signed-tag GitHub Releases with SLSA provenance (`release.yml`), and issue triage (`auto-assign-issue.yml`). |
 
 ### Invariants to preserve when enhancing
 
@@ -206,13 +207,12 @@ If the plugin is installed in the workspace at `<workspace>/.agents/plugins/sing
 
 ### Local verification
 
-Create a disposable virtual environment (so system/Homebrew Python stays untouched), install dev tools, and run all static, unit, contract, and isolated E2E checks:
+Create a disposable Python 3.10+ virtual environment (so system/Homebrew Python stays untouched), install dev tools, and run all static, unit, contract, and isolated E2E checks:
 
 ```sh
 tmpdir=$(mktemp -d)
 python3 -m venv "$tmpdir/venv"
-"$tmpdir/venv/bin/pip" install --upgrade pip
-"$tmpdir/venv/bin/pip" install ruff mypy basedpyright pytest
+"$tmpdir/venv/bin/pip" install --disable-pip-version-check --require-hashes -r requirements/dev-test.txt -r requirements/dev-lint.txt
 
 # Static checks, strict typing, unit & POSIX sh contract tests, and agy plugin validate --strict
 PATH="$tmpdir/venv/bin:$PATH" make check
@@ -226,7 +226,7 @@ make clean
 
 ### Versioning & releasing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-reviews--releases) for the Semantic Versioning, [CHANGELOG.md](CHANGELOG.md), and signed-tag release procedure ([`.github/workflows/release.yml`](.github/workflows/release.yml)), and [GOVERNANCE.md](GOVERNANCE.md#branch-protection--release-authority) for release authority.
+See [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-reviews--releases) for the Semantic Versioning, [CHANGELOG.md](CHANGELOG.md), and signed-tag release procedure ([`.github/workflows/release.yml`](.github/workflows/release.yml)), [SECURITY.md](SECURITY.md#release-verification--updates) for local release verification, and [GOVERNANCE.md](GOVERNANCE.md#branch-protection--release-authority) for release authority.
 
 ## Community, Support & Security
 

@@ -1,10 +1,45 @@
-# Weekly automated updates for SHA-pinned workflow dependencies under .github/workflows/.
-# Prefix commits and PR titles with `ci:` to match Conventional Commits format.
+# Weekly automated updates for SHA-pinned GitHub Actions and hash-pinned Python dev tooling.
+# Cooldown waits 7 days on version updates (security updates remain immediate).
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "ci"
+    reviewers:
+      - "rbeauchamp"
+      - "richardzip"
     commit-message:
       prefix: "ci"
+    groups:
+      github-actions-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "pip"
+    directory: "/requirements"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "ci"
+    reviewers:
+      - "rbeauchamp"
+      - "richardzip"
+    commit-message:
+      prefix: "ci"
+    groups:
+      dev-tooling-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"

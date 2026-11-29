@@ -4,6 +4,10 @@ on:
   issues:
     types: [opened]
 
+concurrency:
+  group: auto-assign-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
 permissions: {}
 
 jobs:
@@ -19,7 +23,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           AUTHOR_ASSOCIATION: ${{ github.event.issue.author_association }}
           USER_TYPE: ${{ github.event.issue.user.type }}
@@ -44,4 +47,4 @@ jobs:
             exit 1
           fi
           jq -n --arg a "$assignee" '{assignees: [$a]}' \
-            | gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/assignees" --method POST --input - >/dev/null
+            | gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}/assignees" --method POST --input - >/dev/null

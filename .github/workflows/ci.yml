@@ -39,15 +39,19 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install development tooling
+      - name: Install hash-pinned development tooling
         shell: bash
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          if [[ "${{ matrix.python-version }}" == "3.12" ]]; then
-            python -m pip install ruff mypy basedpyright pytest
+          if [[ "$PYTHON_VERSION" == "3.12" ]]; then
+            python -m pip install --disable-pip-version-check --require-hashes \
+              -r requirements/dev-test.txt \
+              -r requirements/dev-lint.txt
           else
-            python -m pip install pytest
+            python -m pip install --disable-pip-version-check --require-hashes \
+              -r requirements/dev-test.txt
           fi
 
       - name: Ensure shellcheck is available
@@ -59,16 +63,18 @@ jobs:
               sudo apt-get update -qq
               sudo apt-get install -y --no-install-recommends shellcheck
             elif [[ "${RUNNER_OS:-}" == "macOS" ]]; then
-              brew install shellcheck
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install shellcheck
             fi
           fi
           shellcheck --version
 
       - name: Run linters, strict type checks, tests, and hook contract checks
         shell: bash
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
           set -euo pipefail
-          if [[ "${{ matrix.python-version }}" == "3.12" ]]; then
+          if [[ "$PYTHON_VERSION" == "3.12" ]]; then
             ruff check .
             ruff format --check .
             mypy
@@ -77,7 +83,8 @@ jobs:
           pytest -m "not e2e" -v
           python -c '
           import json, subprocess
-          hooks = json.load(open("hooks.json", encoding="utf-8"))["single-agy-model-guard"]
+          with open("hooks.json", encoding="utf-8") as fh:
+              hooks = json.load(fh)["single-agy-model-guard"]
           cmds = (
               [h["command"] for h in hooks["SessionStart"]]
               + [h["command"] for h in hooks["PreInvocation"]]
@@ -100,3 +107,56 @@ jobs:
           ln -s "$tmpdir/does-not-exist.json" "$tmpdir/broken/single-agy-model/config.json"
           printf '{"modelName":"gemini-4-neon-xhigh"}' | XDG_CONFIG_HOME="$tmpdir/broken" python -I ./scripts/model_guard.py pre-invocation | grep -q '"terminationBehavior":"terminate"'
           test -L "$tmpdir/broken/single-agy-model/config.json"
+
+  lint-workflows:
+    name: lint-workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run actionlint with shellcheck
+        shell: bash
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl --disable --proto '=https' --tlsv1.2 --location --fail --silent --show-error --retry 3 \
+            --output "${tmpdir}/${archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          printf '%s  %s\n' "${ACTIONLINT_SHA256}" "${tmpdir}/${archive}" | sha256sum -c -
+          tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}" actionlint
+          "${tmpdir}/actionlint" -shellcheck "$(command -v shellcheck)"
+
+      - name: Run zizmor workflow security audit
+        shell: bash
+        env:
+          ZIZMOR_VERSION: "1.33.1"
+          ZIZMOR_SHA256: "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43"
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          archive="zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          curl --disable --proto '=https' --tlsv1.2 --location --fail --silent --show-error --retry 3 \
+            --output "${tmpdir}/${archive}" \
+            "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/${archive}"
+          printf '%s  %s\n' "${ZIZMOR_SHA256}" "${tmpdir}/${archive}" | sha256sum -c -
+          tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}" zizmor
+          "${tmpdir}/zizmor" \
+            --persona=regular \
+            --format=github \
+            --collect=all \
+            --strict-collection \
+            --no-online-audits \
+            --color=always \
+            -- .
