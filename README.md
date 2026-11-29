@@ -134,7 +134,7 @@ This plugin enforces model selection inside local Antigravity CLI, Antigravity A
 | `assets/logo.svg` | Square high-contrast plugin icon (`viewBox >= 128x128`). |
 | `pyproject.toml` & `Makefile` | Strict `ruff` (`ALL`), `mypy --strict`, `basedpyright` (`strict`), `pytest`, `shellcheck`, and `agy plugin validate --strict`. |
 | `tests/` | Unit/security tests (`test_model_guard.py`), `hooks.json` shell & hygiene contract tests (`test_hooks_contract.py`), and isolated live `agy -p` E2E tests (`test_e2e_agy.py`). |
-| `.github/workflows/ci.yml` | Matrix CI on `ubuntu-24.04` and `macos-latest` across Python `3.9` and `3.12`. |
+| `.github/workflows/` | Matrix CI (`ci.yml` on `ubuntu-24.04` and `macos-latest` across Python `3.9` and `3.12`), signed-tag GitHub Releases (`release.yml`), and issue triage (`auto-assign-issue.yml`). |
 
 ### Invariants to preserve when enhancing
 
@@ -166,9 +166,9 @@ make clean
 ### Versioning & releasing
 
 1. Bump `"version"` in **both** `plugin.json` and `pyproject.toml` following Semantic Versioning (`fix` → patch, `feat` → minor, breaking change → major); `tests/test_hooks_contract.py` verifies they stay in sync.
-2. Run `make check` and `make test-e2e` cleanly, then commit with Conventional Commits (`type(scope): summary`) and push to `main`.
+2. Run `make check` and `make test-e2e` cleanly, open a pull request with Conventional Commits (`type(scope): summary`) following [CONTRIBUTING.md](CONTRIBUTING.md), and squash-merge to `main` after peer review and required CI checks pass.
 3. Confirm GitHub Actions CI passes across all matrix legs on `main`.
-4. Create a signed tag (`git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`), publish a GitHub Release (`gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."`), and verify remote strict validation (`agy plugin validate --strict https://github.com/rbeauchamp/single-agy-model`).
+4. Push a GPG-signed annotated tag (`git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`). Pushing `v*` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which re-runs `.github/workflows/ci.yml`, verifies tag signature, `origin/main` ancestry, and `plugin.json`/`pyproject.toml` version parity, and publishes the GitHub Release; afterward verify remote strict validation (`agy plugin validate --strict https://github.com/rbeauchamp/single-agy-model`).
 
 ## License
 

@@ -1,0 +1,60 @@
+# Repository-local validation configuration for rbeauchamp/single-agy-model.
+#
+# no-mistakes reads commands.*, verify.*, pr.{template,appendix}, and
+# review.path_instructions only from the trusted default branch (origin/main),
+# so changes here govern runs that start after this file lands on main.
+#
+# no_ci is intentionally omitted because .github/workflows/ci.yml enforces
+# cross-platform checks on every pull request.
+
+commands:
+  prepare: |
+    set -eu
+    if ! (command -v ruff >/dev/null 2>&1 && command -v mypy >/dev/null 2>&1 && command -v basedpyright >/dev/null 2>&1 && command -v pytest >/dev/null 2>&1); then
+      if [ ! -x .venv/bin/pip ]; then
+        rm -rf .venv
+        python3 -m venv .venv
+      fi
+      if [ ! -x .venv/bin/ruff ] || [ ! -x .venv/bin/mypy ] || [ ! -x .venv/bin/basedpyright ] || [ ! -x .venv/bin/pytest ]; then
+        .venv/bin/pip install --quiet --disable-pip-version-check ruff mypy basedpyright pytest
+      fi
+    fi
+  lint: |
+    set -eu
+    if [ -d .venv/bin ]; then
+      PATH="$PWD/.venv/bin:$PATH"
+      export PATH
+    fi
+    PYTHONDONTWRITEBYTECODE=1 ruff check .
+    PYTHONDONTWRITEBYTECODE=1 ruff format --check .
+    PYTHONDONTWRITEBYTECODE=1 mypy
+    PYTHONDONTWRITEBYTECODE=1 basedpyright
+    if command -v agy >/dev/null 2>&1; then
+      agy plugin validate --strict .
+    fi
+  verify: |
+    set -eu
+    if [ -d .venv/bin ]; then
+      PATH="$PWD/.venv/bin:$PATH"
+      export PATH
+    fi
+    PYTHONDONTWRITEBYTECODE=1 make check
+
+verify:
+  tests_as_evidence:
+    policy: allow
+  instructions: |
+    Never read, write, or mutate `~/.config/single-agy-model/config.json` or `~/.gemini/config/plugins/single-agy-model/` during validation.
+    When a change alters `scripts/model_guard.py`, `scripts/default_config.json`, `hooks.json`, `plugin.json`, or `rules/AGENTS.md`, drive the real hook commands via `/bin/sh -c` and `/usr/bin/python3 -I` against a disposable `mktemp -d` `XDG_CONFIG_HOME` directory (removed on exit), and run `if [ -d .venv/bin ]; then PATH="$PWD/.venv/bin:$PATH"; export PATH; fi; make test-e2e` when live `agy` plugin integration behavior changed.
+    When a change touches only repository governance, documentation, or GitHub Actions workflows, verify workflow and configuration validity alongside `make check` without unnecessary live `agy` invocations.
+
+pr:
+  template: .github/pull_request_template.md
+  appendix: minimal
+
+review:
+  path_instructions:
+    - path: "*"
+      instructions: |
+        Preserve every plugin and security invariant in README.md and CONTRIBUTING.md: keep `scripts/model_guard.py` Python 3.9+ stdlib-only (`0755`), keep the initial seed exclusively in `scripts/default_config.json` with zero hardcoded default model/effort strings in `scripts/model_guard.py`, `hooks.json`, `plugin.json`, or `rules/AGENTS.md`, keep relative `./scripts/model_guard.py` and fail-closed `|| printf` POSIX `sh` wrappers in `hooks.json`, keep `plugin.json` and `pyproject.toml` versions in lockstep, keep YAML frontmatter out of `rules/AGENTS.md`, never add a repo-root `AGENTS.md`, and keep all tracked files free of hardcoded user home directory paths.
+        Before committing repairs in any fix round, run `if [ -d .venv/bin ]; then PATH="$PWD/.venv/bin:$PATH"; export PATH; fi; PYTHONDONTWRITEBYTECODE=1 make check` so broken lint, typing, contract tests, shellcheck, or `agy plugin validate --strict .` never escape to another round.
