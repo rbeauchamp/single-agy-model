@@ -1,0 +1,39 @@
+name: Question / Support
+description: Ask a usage, configuration, or troubleshooting question (GitHub Discussions is disabled).
+title: "question: "
+labels:
+  - question
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before asking, please check [README.md](https://github.com/rbeauchamp/single-agy-model/blob/main/README.md) and [SUPPORT.md](https://github.com/rbeauchamp/single-agy-model/blob/main/SUPPORT.md).
+
+        **Do not post unpatched security vulnerabilities here** — use [GitHub Private Vulnerability Reporting](https://github.com/rbeauchamp/single-agy-model/security/advisories/new) instead.
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: What are you trying to accomplish or clarify?
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Context & what you tried (optional)
+      description: Antigravity surface (CLI, App, IDE, /swarm), OS, plugin version, and redacted steps you already tried.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I confirm this is NOT an unpatched security vulnerability.
+          required: true
+        - label: I checked README.md, SUPPORT.md, and existing issues first.
+          required: true

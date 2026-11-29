@@ -1,4 +1,12 @@
-<!-- Replace this comment with a short paragraph stating what the change does and why, for a reader who saw none of the work. This description becomes the squash-merge commit body on main, so write it as a record of the change as it stands, not of how its review went. If the change resolves issues, add a closing line of its own for each one (`Closes #N.`). Keep the four top-level headings below in every pull request, with their text unchanged and in this order; where a section has nothing to report, write one line stating so and why instead of removing it. Write each paragraph and each list item on a single line, because GitHub renders line breaks as hard breaks. Never include private paths, secrets, or AI co-author trailers. -->
+<!-- Replace this comment with a short paragraph stating what the change does and why, for a reader who saw none of the work. This description becomes the squash-merge commit body on main, so write it as a record of the change as it stands, not of how its review went. If the change resolves issues, add a closing line of its own for each one (`Closes #N.`). Keep the four top-level headings below in every pull request, with their text unchanged and in this order; where a section has nothing to report, write one line stating so and why instead of removing it. Write each paragraph and each list item on a single line, because GitHub renders line breaks as hard breaks. Never include private paths, secrets, or AI co-author trailers.
+
+Pre-submission checklist (verify before requesting review; this comment is stripped when replaced):
+- Local checks: `make check` and `agy plugin validate --strict .` passed cleanly (plus `make test-e2e` if runtime hook behavior changed).
+- Hygiene & invariants: zero hardcoded local home paths, private identifiers, secrets, runtime model/effort defaults, root `AGENTS.md`, or AI co-author trailers.
+- Version parity: `plugin.json` and `pyproject.toml` versions stay identical when bumping versions.
+- Security scope: respects `SECURITY.md` and Trusted Computing Base boundaries; never discloses unpatched vulnerabilities in public PRs.
+- AI assistance disclosure: if AI tools assisted materially, briefly note the scope and human verification performed in the summary or `# Mission accounting` (never via `Co-Authored-By` trailers).
+-->
 
 # Mission accounting
 

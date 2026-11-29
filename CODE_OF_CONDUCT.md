@@ -1,27 +1,72 @@
 # Code of Conduct
 
-## Our pledge and standards
+## Our Pledge
 
-Single AGY Model adopts the [Contributor Covenant Code of Conduct, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct.html). Everyone participating in Single AGY Model—human contributors, reviewers, maintainers, and anyone directing an AI agent—is expected to keep the project welcoming and harassment-free.
+Single AGY Model adopts the [Contributor Covenant Code of Conduct, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct.html). We as contributors, reviewers, maintainers, and anyone directing an AI coding agent pledge to make participation in our community a harassment-free experience for everyone, regardless of age, body size, visible or invisible disability, ethnicity, sex characteristics, gender identity and expression, level of experience, education, socio-economic status, nationality, personal appearance, race, caste, color, religion, or sexual identity and orientation.
 
-- Direct technical criticism at the work (the code, hook contract, security boundary, test, workflow, or document), never at the person.
-- Be respectful of differing viewpoints and experiences, and accept constructive criticism of claims, designs, and implementations.
-- Do not engage in harassment, personal or political attacks, trolling, insulting or derogatory comments, sexualized language or imagery, or publishing others' private information without explicit permission.
+We pledge to act and interact in ways that contribute to an open, welcoming, diverse, inclusive, and healthy community.
+
+## Our Standards
+
+Examples of behavior that contributes to a positive environment for our community include:
+
+- Demonstrating empathy and kindness toward other people.
+- Directing technical criticism at the work (the code, hook contract, security boundary, test, workflow, or document) rather than the person.
+- Being respectful of differing opinions, viewpoints, and experiences.
+- Giving and gracefully accepting constructive feedback.
+- Accepting responsibility and apologizing to those affected by our mistakes, and learning from the experience.
+- Focusing on what is best not just for us as individuals, but for the overall community.
+
+Examples of unacceptable behavior include:
+
+- The use of sexualized language or imagery, and sexual attention or advances of any kind.
+- Trolling, insulting or derogatory comments, and personal or political attacks.
+- Public or private harassment.
+- Publishing others' private information, such as a physical or email address, without their explicit permission.
+- Other conduct which could reasonably be considered inappropriate in a professional setting.
+
+## Enforcement Responsibilities
+
+Project maintainers ([@rbeauchamp](https://github.com/rbeauchamp) and [@richardzip](https://github.com/richardzip), as documented in [GOVERNANCE.md](GOVERNANCE.md) and [`.github/CODEOWNERS`](.github/CODEOWNERS)) are responsible for clarifying and enforcing our standards of acceptable behavior and will take appropriate and fair corrective action in response to any behavior that they deem inappropriate, threatening, offensive, or harmful.
+
+Project maintainers have the right and responsibility to remove, edit, or reject comments, commits, code, issues, pull requests, and other contributions that are not aligned to this Code of Conduct, and will communicate reasons for moderation decisions when appropriate.
 
 ## Scope
 
-This Code of Conduct applies in all spaces managed by the Single AGY Model project on GitHub ([issues](https://github.com/rbeauchamp/single-agy-model/issues), [pull requests](https://github.com/rbeauchamp/single-agy-model/pulls), reviews, and comments) and whenever someone represents the project in public.
+This Code of Conduct applies within all community spaces managed by Single AGY Model on GitHub ([issues](https://github.com/rbeauchamp/single-agy-model/issues), [pull requests](https://github.com/rbeauchamp/single-agy-model/pulls), reviews, and comments), and also applies when an individual is officially representing the community in public spaces.
 
-## Reporting and enforcement
+## Reporting
 
-Single AGY Model is maintained by Richard Beauchamp ([@rbeauchamp](https://github.com/rbeauchamp)) on a best-effort basis and promises no response time (matching [SECURITY.md](SECURITY.md)).
+Single AGY Model is maintained by [@rbeauchamp](https://github.com/rbeauchamp) and [@richardzip](https://github.com/richardzip) on a best-effort basis with non-binding response expectations and no contractual SLA (matching [SECURITY.md](SECURITY.md) and [SUPPORT.md](SUPPORT.md)).
 
-Single AGY Model does not currently publish a private direct contact channel to the maintainer for conduct-only complaints. Report vulnerabilities covered by [SECURITY.md](SECURITY.md) privately through [GitHub's private vulnerability reporting for rbeauchamp/single-agy-model](https://github.com/rbeauchamp/single-agy-model/security/advisories/new); do not use that form for conduct complaints, as GitHub treats submissions as proposed security advisories and adds the submitter as a collaborator and credited user.
+Single AGY Model does not currently publish a private direct email address for conduct-only reports. For abusive, harassing, or spam content or accounts in Single AGY Model's GitHub spaces, report them directly through [GitHub's abuse-reporting workflow](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam) so GitHub Support and repository moderation controls can act promptly.
 
-For abusive or harassing content or accounts in Single AGY Model's GitHub spaces, use [GitHub's abuse-reporting workflow](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam) to report them to GitHub Support.
+Report security vulnerabilities covered by [SECURITY.md](SECURITY.md) privately through [GitHub's private vulnerability reporting for rbeauchamp/single-agy-model](https://github.com/rbeauchamp/single-agy-model/security/advisories/new). Do not use that form for conduct-only complaints, because GitHub treats submissions as proposed security advisories and adds the submitter as an advisory collaborator.
 
-To enforce these standards, the maintainer may warn a participant, edit, remove, or reject comments, issues, commits, pull requests, or other contributions that violate this Code of Conduct, or impose a temporary or permanent ban on participation in Single AGY Model.
+## Enforcement Guidelines
 
-## Attribution and license
+Project maintainers will follow these Community Impact Guidelines in determining the consequences for any action they deem in violation of this Code of Conduct:
 
-Adapted from the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct.html), available at `https://www.contributor-covenant.org`, licensed under [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/). Changes from the original: condensed to adopt version 2.1 by reference and tailored scope, reporting, and enforcement to Single AGY Model's GitHub repository.
+### 1. Correction
+
+- **Community Impact:** Use of inappropriate language or other behavior deemed unprofessional or unwelcome in the community.
+- **Consequence:** A private or targeted warning from project maintainers, providing clarity around the nature of the violation and an explanation of why the behavior was inappropriate. A public apology may be requested.
+
+### 2. Warning
+
+- **Community Impact:** A violation through a single incident or series of actions.
+- **Consequence:** A warning with consequences for continued behavior. No interaction with the people involved, including unsolicited interaction with those enforcing the Code of Conduct, for a specified period of time. Violating these terms may lead to a temporary or permanent ban.
+
+### 3. Temporary Ban
+
+- **Community Impact:** A serious violation of community standards, including sustained inappropriate behavior.
+- **Consequence:** A temporary ban from any sort of interaction or public communication with the community for a specified period of time. No public or private interaction with the people involved, including unsolicited interaction with those enforcing the Code of Conduct, is allowed during this period. Violating these terms may lead to a permanent ban.
+
+### 4. Permanent Ban
+
+- **Community Impact:** Demonstrating a pattern of violation of community standards, including sustained inappropriate behavior, harassment of an individual, or aggression toward or disparagement of classes of individuals.
+- **Consequence:** A permanent ban from any sort of public interaction within the community.
+
+## Attribution
+
+This Code of Conduct is adapted from the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct.html), available at `https://www.contributor-covenant.org`, licensed under [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/). Changes from the original: tailored scope, reporting guidance (explicitly noting that no private conduct email address is currently configured and directing abuse reports to GitHub's abuse-reporting workflow), and maintainer attribution to Single AGY Model's GitHub repository.

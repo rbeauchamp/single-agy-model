@@ -1,0 +1,101 @@
+name: Bug Report
+description: Report a reproducible defect in single-agy-model (not an unpatched security vulnerability).
+title: "bug: "
+labels:
+  - bug
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Stop if this is a security vulnerability or model-lock bypass:** do not open a public issue. Report it privately through [GitHub Private Vulnerability Reporting](https://github.com/rbeauchamp/single-agy-model/security/advisories/new) per [SECURITY.md](https://github.com/rbeauchamp/single-agy-model/blob/main/SECURITY.md).
+
+        Please redact private home paths, tokens, secrets, and proprietary prompts before submitting.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of the bug and which hook or plugin behavior failed.
+      placeholder: Describe what went wrong.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Exact command, hook event payload, or step-by-step sequence to reproduce the issue.
+      placeholder: |
+        1. Configure config.json with ...
+        2. Run `agy ...` or invoke `scripts/model_guard.py ...`
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behavior
+      description: State what should have happened and what actually happened (including exit code, hook JSON output, or token usage if relevant).
+    validations:
+      required: true
+
+  - type: input
+    id: plugin_version
+    attributes:
+      label: single-agy-model version or commit SHA
+      description: Version from plugin.json, release tag (e.g., v1.2.0), or commit SHA.
+      placeholder: v1.2.0
+    validations:
+      required: true
+
+  - type: input
+    id: agy_version
+    attributes:
+      label: Antigravity version & surface
+      description: Output of `agy --version` and which surface you used (CLI, App, IDE, subagent, or /swarm).
+      placeholder: agy 1.5.20 (CLI)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: python_version
+    attributes:
+      label: Python version
+      description: Output of `/usr/bin/python3 --version` and/or `python3 --version`.
+      placeholder: Python 3.9.6
+    validations:
+      required: true
+
+  - type: textarea
+    id: config_context
+    attributes:
+      label: Redacted config & environment context (optional)
+      description: Sanitized `config.json` shape, whether `XDG_CONFIG_HOME` is set, and whether the plugin is installed globally or per-workspace.
+      render: json
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I confirm this is NOT an unpatched security vulnerability or model-lock bypass covered by SECURITY.md.
+          required: true
+        - label: I searched existing issues and checked README.md (including Trusted Computing Base boundaries).
+          required: true
+        - label: I redacted all private paths, secrets, tokens, and proprietary data.
+          required: true

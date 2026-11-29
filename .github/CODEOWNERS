@@ -1,1 +1,17 @@
+# Default ownership across the repository (preserves two-account peer review once require_code_owner_review is enabled).
 * @rbeauchamp @richardzip
+
+# Repository governance, templates, Dependabot, and GitHub Actions workflows.
+/.github/ @rbeauchamp @richardzip
+/SECURITY.md @rbeauchamp @richardzip
+/GOVERNANCE.md @rbeauchamp @richardzip
+/CODE_OF_CONDUCT.md @rbeauchamp @richardzip
+/CONTRIBUTING.md @rbeauchamp @richardzip
+/.no-mistakes.yaml @rbeauchamp @richardzip
+
+# Security-critical plugin runtime, hooks, manifest, bundled seed, and always-on agent rules.
+/hooks.json @rbeauchamp @richardzip
+/plugin.json @rbeauchamp @richardzip
+/pyproject.toml @rbeauchamp @richardzip
+/scripts/ @rbeauchamp @richardzip
+/rules/AGENTS.md @rbeauchamp @richardzip

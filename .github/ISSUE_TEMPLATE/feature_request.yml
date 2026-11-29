@@ -1,0 +1,53 @@
+name: Feature Request
+description: Propose an enhancement or capability aligned with single-agy-model's fail-closed, stdlib-only design.
+title: "feat: "
+labels:
+  - enhancement
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please open a feature request before investing effort in a large pull request so we can align on scope and core invariants (zero-dependency Python 3.9+ stdlib runtime, single local SSOT `config.json`, fail-closed enforcement, and portable `rules/AGENTS.md`).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What limitation, workflow gap, or failure mode are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the change you want to see and how users or hooks would interact with it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Impact on security & plugin invariants
+      description: Explain how this preserves fail-closed pre-inference enforcement, Python 3.9+ stdlib-only execution, single local SSOT config, and portable rules (or call out any explicit tradeoff).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Other approaches or workarounds you considered.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I searched existing issues to avoid duplicates.
+          required: true
+        - label: I read README.md and CONTRIBUTING.md.
+          required: true
