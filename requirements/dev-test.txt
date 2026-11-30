@@ -1,4 +1,5 @@
-# Hash-pinned test dependencies (Python 3.9+ compatible across Linux and macOS).
+# Hash-pinned test dependencies (Python 3.10+ across Linux and macOS; Dependabot-managed).
+# For Python 3.9 CI verification, use the frozen lockfile at requirements/py39/dev-test.txt.
 # Install with: python3 -m pip install --require-hashes -r requirements/dev-test.txt
 
 colorama==0.4.6 ; sys_platform == "win32" \
