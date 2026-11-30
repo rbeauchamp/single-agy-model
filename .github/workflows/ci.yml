@@ -49,9 +49,12 @@ jobs:
             python -m pip install --disable-pip-version-check --require-hashes \
               -r requirements/dev-test.txt \
               -r requirements/dev-lint.txt
-          else
+          elif [[ "$PYTHON_VERSION" == "3.9" ]]; then
             python -m pip install --disable-pip-version-check --require-hashes \
-              -r requirements/dev-test.txt
+              -r requirements/py39/dev-test.txt
+          else
+            echo "Unsupported matrix Python version: ${PYTHON_VERSION}" >&2
+            exit 1
           fi
 
       - name: Ensure shellcheck is available

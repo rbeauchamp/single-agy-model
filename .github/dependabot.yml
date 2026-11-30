@@ -25,6 +25,9 @@ updates:
 
   - package-ecosystem: "pip"
     directory: "/requirements"
+    # Exclude the frozen Python 3.9 CI test lockfile (requirements/py39/dev-test.txt).
+    exclude-paths:
+      - "requirements/py39/**"
     schedule:
       interval: "weekly"
     cooldown:
