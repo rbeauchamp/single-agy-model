@@ -25,9 +25,12 @@ updates:
 
   - package-ecosystem: "pip"
     directory: "/requirements"
-    # Exclude the frozen Python 3.9 CI test lockfile (requirements/py39/dev-test.txt).
+    # Defense-in-depth for version updates (exclude-paths patterns are relative to `directory`
+    # and apply to version updates only). The frozen Python 3.9 CI test lockfile also uses a
+    # non-manifest filename (requirements/py39/dev-test.lock) so Dependabot security updates
+    # and GitHub Dependency Graph pip manifest auto-discovery cannot target it.
     exclude-paths:
-      - "requirements/py39/**"
+      - "py39/**"
     schedule:
       interval: "weekly"
     cooldown:

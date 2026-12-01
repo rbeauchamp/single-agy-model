@@ -33,7 +33,7 @@ Preserve the bundled-seed, fail-closed `hooks.json`, and filesystem/parser secur
 
 ## Local Verification
 
-Install development tools into a disposable Python 3.10+ virtual environment (or repo-local ignored `.venv/`; use the frozen `requirements/py39/dev-test.txt` lockfile for Python 3.9 `pytest` runs) and run `make check` cleanly before committing or opening a pull request:
+Install development tools into a disposable Python 3.10+ virtual environment (or repo-local ignored `.venv/`; use the frozen `requirements/py39/dev-test.lock` lockfile for Python 3.9 `pytest` runs) and run `make check` cleanly before committing or opening a pull request:
 
 ```sh
 tmpdir=$(mktemp -d)

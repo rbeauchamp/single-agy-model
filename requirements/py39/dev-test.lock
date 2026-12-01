@@ -1,6 +1,7 @@
 # Hash-pinned test dependencies intentionally frozen for Python 3.9 CI verification (Linux and macOS).
-# Excluded from Dependabot updates in .github/dependabot.yml because newer upstream releases require Python >= 3.10.
-# Install with: python3 -m pip install --require-hashes -r requirements/py39/dev-test.txt
+# Uses a non-manifest .lock filename (outside Dependabot version/security updates and GitHub Dependency Graph
+# pip manifest auto-discovery) because newer upstream releases require Python >= 3.10.
+# Install with: python3 -m pip install --require-hashes -r requirements/py39/dev-test.lock
 
 colorama==0.4.6 ; sys_platform == "win32" \
     --hash=sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44 \

@@ -51,7 +51,7 @@ jobs:
               -r requirements/dev-lint.txt
           elif [[ "$PYTHON_VERSION" == "3.9" ]]; then
             python -m pip install --disable-pip-version-check --require-hashes \
-              -r requirements/py39/dev-test.txt
+              -r requirements/py39/dev-test.lock
           else
             echo "Unsupported matrix Python version: ${PYTHON_VERSION}" >&2
             exit 1
