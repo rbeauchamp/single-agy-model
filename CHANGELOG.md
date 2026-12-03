@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Removed the redundant `push` triggers (`main` branch and duplicate `v*` tags already run via `workflow_call` from `.github/workflows/release.yml`) from `.github/workflows/ci.yml`, keeping `pull_request`, `workflow_call`, and `workflow_dispatch` now that `main` enforces strict up-to-date required PR checks.
 - Updated `rules/AGENTS.md` and `SECURITY.md` to document Antigravity `1.5.20`'s omission of plugin bundles inside native `/swarm` worker conversations, require coordinators to instruct workers never to switch models, and point to the standalone `.agents/hooks.json` guard (`#6`).
 - Documented manual plugin updating (`agy plugin uninstall single-agy-model && agy plugin install https://github.com/rbeauchamp/single-agy-model`) as a copyable shell snippet in `README.md`, noting that GitHub URL and local plugin installs do not auto-update (`#2`, `#3`).
 - Expanded `.gitignore` to ignore `.env*`, build/packaging artifacts (`dist/`, `build/`, `*.egg-info/`), and test coverage/hypothesis caches.
