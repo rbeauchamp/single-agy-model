@@ -1078,6 +1078,8 @@ def test_pre_tool_use_swarm_denies_case_variant_model_keys(args: dict[str, objec
     }
     resp = guard.evaluate_pre_tool_use_swarm(payload, "gemini-4-neon-xhigh")
     reason = _assert_swarm_denied(resp)
+    assert "Unexpected error" not in reason
+    assert "Unexpected swarm argument" in reason
     assert "gemini-4-neon-xhigh" in reason
 
 
@@ -1198,58 +1200,106 @@ def test_pre_tool_use_invoke_subagent_denies_unexpected_lowercase_model_arg(
     }
     resp = guard.evaluate_pre_tool_use_invoke_subagent(payload, "gemini-4-neon-xhigh")
     reason = _assert_swarm_denied(resp)
+    assert "Unexpected error" not in reason
+    assert "Unexpected subagent argument 'model'" in reason
     assert "gemini-4-neon-xhigh" in reason
 
 
 @pytest.mark.parametrize(
-    "bad_args",
+    ("bad_args", "expected_fragment"),
     [
         # Top-level non-canonical case variants of 'Model'
-        {"TypeName": "browser", "MODEL": "flash"},
-        {"TypeName": "browser", "mOdEl": "flash"},
-        {"TypeName": "browser", "MoDeL": "inherit"},
-        {"TypeName": "browser", "Model": "inherit", "MODEL": "flash"},
-        {"TypeName": "browser", "model": "inherit"},
-        {"TypeName": "browser", "model": ""},
-        {"TypeName": "browser", "model": None},
+        ({"TypeName": "browser", "MODEL": "flash"}, "Unexpected subagent argument 'MODEL'"),
+        ({"TypeName": "browser", "mOdEl": "flash"}, "Unexpected subagent argument 'mOdEl'"),
+        ({"TypeName": "browser", "MoDeL": "inherit"}, "Unexpected subagent argument 'MoDeL'"),
+        (
+            {"TypeName": "browser", "Model": "inherit", "MODEL": "flash"},
+            "Unexpected subagent argument 'MODEL'",
+        ),
+        ({"TypeName": "browser", "model": "inherit"}, "Unexpected subagent argument 'model'"),
+        ({"TypeName": "browser", "model": ""}, "Unexpected subagent argument 'model'"),
+        ({"TypeName": "browser", "model": None}, "Unexpected subagent argument 'model'"),
         # Batched item non-canonical case variants of 'Model'
-        {"Subagents": [{"TypeName": "browser", "MODEL": "flash"}]},
-        {"Subagents": [{"TypeName": "browser", "mOdEl": "inherit"}]},
-        {"Subagents": [{"TypeName": "browser", "Model": "inherit", "MODEL": "flash"}]},
-        {"Subagents": [{"TypeName": "browser", "Model": "inherit", "model": ""}]},
-        {"Subagents": [{"TypeName": "browser", "Model": "inherit", "model": None}]},
-        {"Subagents": [{"TypeName": "browser", "Model": "inherit", "model": "inherit"}]},
+        (
+            {"Subagents": [{"TypeName": "browser", "MODEL": "flash"}]},
+            "Unexpected subagent argument 'MODEL'",
+        ),
+        (
+            {"Subagents": [{"TypeName": "browser", "mOdEl": "inherit"}]},
+            "Unexpected subagent argument 'mOdEl'",
+        ),
+        (
+            {"Subagents": [{"TypeName": "browser", "Model": "inherit", "MODEL": "flash"}]},
+            "Unexpected subagent argument 'MODEL'",
+        ),
+        (
+            {"Subagents": [{"TypeName": "browser", "Model": "inherit", "model": ""}]},
+            "Unexpected subagent argument 'model'",
+        ),
+        (
+            {"Subagents": [{"TypeName": "browser", "Model": "inherit", "model": None}]},
+            "Unexpected subagent argument 'model'",
+        ),
+        (
+            {"Subagents": [{"TypeName": "browser", "Model": "inherit", "model": "inherit"}]},
+            "Unexpected subagent argument 'model'",
+        ),
         # Top-level non-canonical case variants alongside canonical Subagents
-        {
-            "MODEL": "flash",
-            "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
-        },
-        {
-            "Model": "inherit",
-            "model": "inherit",
-            "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
-        },
-        {
-            "model": "",
-            "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
-        },
+        (
+            {
+                "MODEL": "flash",
+                "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
+            },
+            "Unexpected subagent argument 'MODEL'",
+        ),
+        (
+            {
+                "Model": "inherit",
+                "model": "inherit",
+                "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
+            },
+            "Unexpected subagent argument 'model'",
+        ),
+        (
+            {
+                "model": "",
+                "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
+            },
+            "Unexpected subagent argument 'model'",
+        ),
         # Non-canonical case variants of 'Subagents'
-        {"subagents": [{"TypeName": "browser", "Model": "flash"}]},
-        {"SUBAGENTS": [{"TypeName": "browser", "Model": "inherit"}]},
-        {"SubAgents": []},
-        {"\u017fubagents": [{"TypeName": "browser", "Model": "flash"}]},
-        {
-            "Model": "inherit",
-            "subagents": [{"TypeName": "browser", "Model": "flash"}],
-        },
-        {
-            "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
-            "subagents": [{"TypeName": "browser", "Model": "flash"}],
-        },
+        (
+            {"subagents": [{"TypeName": "browser", "Model": "flash"}]},
+            "Unexpected invoke_subagent argument 'subagents'",
+        ),
+        (
+            {"SUBAGENTS": [{"TypeName": "browser", "Model": "inherit"}]},
+            "Unexpected invoke_subagent argument 'SUBAGENTS'",
+        ),
+        ({"SubAgents": []}, "Unexpected invoke_subagent argument 'SubAgents'"),
+        (
+            {"\u017fubagents": [{"TypeName": "browser", "Model": "flash"}]},
+            "Unexpected invoke_subagent argument",
+        ),
+        (
+            {
+                "Model": "inherit",
+                "subagents": [{"TypeName": "browser", "Model": "flash"}],
+            },
+            "Unexpected invoke_subagent argument 'subagents'",
+        ),
+        (
+            {
+                "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
+                "subagents": [{"TypeName": "browser", "Model": "flash"}],
+            },
+            "Unexpected invoke_subagent argument 'subagents'",
+        ),
     ],
 )
 def test_pre_tool_use_invoke_subagent_denies_case_variant_keys(
     bad_args: dict[str, object],
+    expected_fragment: str,
 ) -> None:
     """Non-canonical case variants of 'Model' or 'Subagents' fail closed."""
     payload: dict[str, object] = {
@@ -1258,6 +1308,8 @@ def test_pre_tool_use_invoke_subagent_denies_case_variant_keys(
     }
     resp = guard.evaluate_pre_tool_use_invoke_subagent(payload, "gemini-4-neon-xhigh")
     reason = _assert_swarm_denied(resp)
+    assert "Unexpected error" not in reason
+    assert expected_fragment in reason
     assert "gemini-4-neon-xhigh" in reason
 
 
@@ -1613,49 +1665,59 @@ def test_run_hook_reflects_live_config_edits_immediately_after_auto_bootstrap(
 
 
 @pytest.mark.parametrize(
-    "raw_stdin",
+    ("raw_stdin", "expected_fragments"),
     [
-        b"",
-        b"   \n\t  ",
-        b"{not valid json",
-        b'{"modelName": "gemini-4-neon-xhigh"',
-        b"\xff\xfe\x80\x81",
-        b'\xef\xbb\xbf{"modelName":"gemini-4-neon-xhigh"}',
-        b'{"modelName":"gemini-4-neon-xhigh"}\x00',
-        b"[]",
-        b"null",
-        b'"gemini-4-neon-xhigh"',
-        b"123",
-        b'{"modelName":"claude-opus-5-5-low","modelName":"gemini-4-neon-xhigh"}',
-        b'{"modelName": NaN}',
-        b'{"modelName": Infinity}',
-        b'{"modelName":"gemini-4-neon-xhigh","x":1e999}',
-        b'{"modelName":"gemini-4-neon-xhigh","x":-1e999}',
-        (b"[" * 2000) + (b"]" * 2000),
+        (b"", ("empty",)),
+        (b"   \n\t  ", ("not valid JSON",)),
+        (b"{not valid json", ("not valid JSON",)),
+        (b'{"modelName": "gemini-4-neon-xhigh"', ("not valid JSON",)),
+        (b"\xff\xfe\x80\x81", ("not valid UTF-8",)),
+        (b'\xef\xbb\xbf{"modelName":"gemini-4-neon-xhigh"}', ("not valid JSON",)),
+        (b'{"modelName":"gemini-4-neon-xhigh"}\x00', ("not valid JSON",)),
+        (b"[]", ("JSON object",)),
+        (b"null", ("JSON object",)),
+        (b'"gemini-4-neon-xhigh"', ("JSON object",)),
+        (b"123", ("JSON object",)),
+        (
+            b'{"modelName":"claude-opus-5-5-low","modelName":"gemini-4-neon-xhigh"}',
+            ("Duplicate JSON key",),
+        ),
+        (b'{"modelName": NaN}', ("Non-standard JSON constant",)),
+        (b'{"modelName": Infinity}', ("Non-standard JSON constant",)),
+        (b'{"modelName":"gemini-4-neon-xhigh","x":1e999}', ("Non-finite JSON number",)),
+        (b'{"modelName":"gemini-4-neon-xhigh","x":-1e999}', ("Non-finite JSON number",)),
+        ((b"[" * 2000) + (b"]" * 2000), ("not valid JSON", "JSON object")),
     ],
 )
 def test_run_hook_fails_closed_on_malformed_binary_stdin(
     tmp_path: Path,
     raw_stdin: bytes,
+    expected_fragments: tuple[str, ...],
 ) -> None:
     """Malformed, empty, non-UTF8, duplicate-key, or non-object stdin fails closed."""
     cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
 
-    session = guard.run_hook("session-start", io.BytesIO(raw_stdin), config_path=cfg_path)
-    _assert_session_start_error(session)
-
-    pre_inv = guard.run_hook("pre-invocation", io.BytesIO(raw_stdin), config_path=cfg_path)
-    _assert_pre_invocation_blocked(pre_inv)
-
-    pre_tool = guard.run_hook("pre-tool-use-swarm", io.BytesIO(raw_stdin), config_path=cfg_path)
-    _assert_swarm_denied(pre_tool)
-
-    pre_sub = guard.run_hook(
-        "pre-tool-use-invoke-subagent",
-        io.BytesIO(raw_stdin),
-        config_path=cfg_path,
+    messages = (
+        _assert_session_start_error(
+            guard.run_hook("session-start", io.BytesIO(raw_stdin), config_path=cfg_path)
+        ),
+        _assert_pre_invocation_blocked(
+            guard.run_hook("pre-invocation", io.BytesIO(raw_stdin), config_path=cfg_path)
+        ),
+        _assert_swarm_denied(
+            guard.run_hook("pre-tool-use-swarm", io.BytesIO(raw_stdin), config_path=cfg_path)
+        ),
+        _assert_swarm_denied(
+            guard.run_hook(
+                "pre-tool-use-invoke-subagent",
+                io.BytesIO(raw_stdin),
+                config_path=cfg_path,
+            )
+        ),
     )
-    _assert_swarm_denied(pre_sub)
+    for msg in messages:
+        assert "Unexpected error" not in msg
+        assert any(fragment in msg for fragment in expected_fragments), msg
 
 
 def test_run_hook_fails_closed_on_oversized_stdin(tmp_path: Path) -> None:
@@ -1770,6 +1832,7 @@ def test_main_rejects_overflow_floats_and_never_emits_infinity_json(
     assert parsed.get("decision") == "deny"
     reason = parsed.get("reason")
     assert isinstance(reason, str)
+    assert "Unexpected error" not in reason
     assert "Non-finite JSON number" in reason
 
 

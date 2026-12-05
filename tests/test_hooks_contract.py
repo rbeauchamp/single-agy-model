@@ -49,6 +49,7 @@ FALLBACK_IGNORED_DIRS = frozenset(
 )
 FALLBACK_IGNORED_FILES = frozenset({".DS_Store", ".coverage"})
 FALLBACK_GUARD_ERROR = "guard script failed to execute"
+UNEXPECTED_GUARD_ERROR = "Unexpected error"
 
 ALLOWED_PLUGIN_JSON_KEYS = frozenset(
     {
@@ -365,29 +366,49 @@ def test_hooks_pre_tool_use_command_live_sh(tmp_path: Path) -> None:
     assert cfg_path.is_file()
     assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
 
-    denied_payloads = (
-        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"model":"   "}}}',
-        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"Model":"flash"}}}',
+    denied_payloads: tuple[tuple[bytes, str], ...] = (
         (
-            b'{"hookEventName":"PreToolUse",'
-            b'"toolCall":{"name":"swarm","args":{"action":"add","x":1e999}}}'
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"model":"   "}}}',
+            "is not permitted",
         ),
         (
-            b'{"hookEventName":"PreToolUse",'
-            b'"toolCall":{"name":"swarm","args":{"model":"Gemini 4 Neon (XHigh)"}}}'
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"Model":"flash"}}}',
+            "Unexpected swarm argument 'Model'",
         ),
         (
-            b'{"hookEventName":"PreToolUse",'
-            b'"toolCall":{"name":"swarm","args":{"model":"gemini-4-neon-high"}}}'
+            (
+                b'{"hookEventName":"PreToolUse",'
+                b'"toolCall":{"name":"swarm","args":{"action":"add","x":1e999}}}'
+            ),
+            "Non-finite JSON number",
         ),
-        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm_wait","args":{"since":0}}}',
-        b"\xff\xfe",
+        (
+            (
+                b'{"hookEventName":"PreToolUse",'
+                b'"toolCall":{"name":"swarm","args":{"model":"Gemini 4 Neon (XHigh)"}}}'
+            ),
+            "is not permitted",
+        ),
+        (
+            (
+                b'{"hookEventName":"PreToolUse",'
+                b'"toolCall":{"name":"swarm","args":{"model":"gemini-4-neon-high"}}}'
+            ),
+            "is not permitted",
+        ),
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm_wait","args":{"since":0}}}',
+            "Unexpected toolCall.name",
+        ),
+        (b"\xff\xfe", "not valid UTF-8"),
     )
-    for bad_payload in denied_payloads:
+    for bad_payload, expected_fragment in denied_payloads:
         res = _run_sh(pre_tool_cmd, bad_payload, cwd=REPO_ROOT, env=env)
         assert res.returncode == 0
-        parsed = _as_str_dict(json.loads(res.stdout.decode("utf-8")))
-        assert parsed.get("decision") == "deny"
+        parsed = _as_str_dict(
+            json.loads(res.stdout.decode("utf-8"), parse_constant=_reject_json_constant)
+        )
+        _assert_intended_deny(parsed, expected_fragment)
 
     # Broken symlink denies even omitted swarm model without overwriting
     cfg_path.unlink()
@@ -454,41 +475,55 @@ def test_hooks_pre_tool_use_invoke_subagent_command_live_sh(tmp_path: Path) -> N
     assert json.loads(inherit_res.stdout.decode("utf-8")) == {"decision": "allow"}
 
     # Disallowed / malformed payloads fail closed
-    def _reject_json_constant(token: str) -> object:
-        msg = f"Unexpected non-RFC8259 JSON constant: {token}"
-        raise ValueError(msg)
-
-    denied_payloads = (
+    denied_payloads: tuple[tuple[bytes, str], ...] = (
         (
-            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
-            b'"args":{"TypeName":"browser","Model":"FLASH"}}}'
+            (
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+                b'"args":{"TypeName":"browser","Model":"FLASH"}}}'
+            ),
+            "is not permitted",
         ),
         (
-            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
-            b'"args":{"TypeName":"browser","Model":"gemini-4-neon-high"}}}'
+            (
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+                b'"args":{"TypeName":"browser","Model":"gemini-4-neon-high"}}}'
+            ),
+            "is not permitted",
         ),
         (
-            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
-            b'"args":{"TypeName":"browser","MODEL":"flash"}}}'
+            (
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+                b'"args":{"TypeName":"browser","MODEL":"flash"}}}'
+            ),
+            "Unexpected subagent argument 'MODEL'",
         ),
         (
-            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
-            b'"args":{"subagents":[{"TypeName":"browser","Model":"flash"}]}}}'
+            (
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+                b'"args":{"subagents":[{"TypeName":"browser","Model":"flash"}]}}}'
+            ),
+            "Unexpected invoke_subagent argument 'subagents'",
         ),
         (
-            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
-            b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash","x":1e999}]}}}'
+            (
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+                b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash","x":1e999}]}}}'
+            ),
+            "Non-finite JSON number",
         ),
-        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{}}}',
-        b"\xff\xfe",
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{}}}',
+            "Unexpected toolCall.name",
+        ),
+        (b"\xff\xfe", "not valid UTF-8"),
     )
-    for bad_payload in denied_payloads:
+    for bad_payload, expected_fragment in denied_payloads:
         res = _run_sh(subagent_cmd, bad_payload, cwd=REPO_ROOT, env=env)
         assert res.returncode == 0
         parsed = _as_str_dict(
             json.loads(res.stdout.decode("utf-8"), parse_constant=_reject_json_constant)
         )
-        assert parsed.get("decision") == "deny"
+        _assert_intended_deny(parsed, expected_fragment)
 
     # Broken symlink denies even explicit Model='inherit' without overwriting
     cfg_path.unlink()
@@ -754,14 +789,13 @@ def test_guard_runs_under_current_and_system_python_isolated(tmp_path: Path) -> 
         )
         assert res_overflow_float.returncode == 0
 
-        def _reject_const(token: str) -> object:
-            msg = f"Unexpected non-RFC8259 constant: {token}"
-            raise ValueError(msg)
-
         parsed_overflow = _as_str_dict(
-            json.loads(res_overflow_float.stdout.decode("utf-8"), parse_constant=_reject_const)
+            json.loads(
+                res_overflow_float.stdout.decode("utf-8"),
+                parse_constant=_reject_json_constant,
+            )
         )
-        assert parsed_overflow.get("decision") == "deny"
+        _assert_intended_deny(parsed_overflow, "Non-finite JSON number")
 
 
 def test_plugin_manifest_schema_and_assets() -> None:
@@ -921,6 +955,20 @@ def _extract_deny_reason(response: dict[str, object]) -> str:
     reason = response.get("reason")
     assert isinstance(reason, str)
     return reason
+
+
+def _reject_json_constant(token: str) -> object:
+    """Reject non-RFC8259 JSON constants (NaN, Infinity, -Infinity) in hook stdout."""
+    msg = f"Unexpected non-RFC8259 JSON constant: {token}"
+    raise ValueError(msg)
+
+
+def _assert_intended_deny(response: dict[str, object], expected_fragment: str) -> None:
+    """Assert a PreToolUse deny came from the intended guard branch, not a fallback wrapper."""
+    reason = _extract_deny_reason(response)
+    assert FALLBACK_GUARD_ERROR not in reason
+    assert UNEXPECTED_GUARD_ERROR not in reason
+    assert expected_fragment in reason
 
 
 def _assert_readme_happy_path_enforcement(

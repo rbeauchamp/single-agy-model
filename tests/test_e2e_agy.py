@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-import model_guard as guard
 import pytest
 
 if TYPE_CHECKING:
@@ -320,18 +319,36 @@ def _select_live_disallowed_models(default_model: str, allowed_slug: str) -> lis
     return selected
 
 
+def _load_seed_model_and_slug() -> tuple[str, str]:
+    """Read scripts/default_config.json directly per the documented SSOT schema."""
+    seed_path = REPO_ROOT / "scripts" / "default_config.json"
+    seed_data = _as_str_dict(json.loads(seed_path.read_text(encoding="utf-8")))
+    assert set(seed_data.keys()) == {"model", "effort"}
+    model = seed_data["model"]
+    effort = seed_data["effort"]
+    assert isinstance(model, str)
+    assert model != ""
+    if effort is None:
+        return model, model
+    assert isinstance(effort, str)
+    assert effort != ""
+    return model, f"{model}-{effort}"
+
+
 def test_e2e_zero_step_auto_bootstrap_blocks_non_default_models(
     isolated_env: IsolatedEnv,
 ) -> None:
     """Fresh empty XDG_CONFIG_HOME bootstraps config.json and blocks disallowed models pre-turn."""
     assert not isolated_env.config_path.exists()
 
-    seed_path = REPO_ROOT / "scripts" / "default_config.json"
-    seed = guard.parse_config_bytes(guard.read_config_bytes(seed_path), seed_path)
-    disallowed_models = _select_live_disallowed_models(seed.model, seed.allowed_slug)
+    seed_model, allowed_slug = _load_seed_model_and_slug()
+    disallowed_models = _select_live_disallowed_models(seed_model, allowed_slug)
     for model in disallowed_models:
         res = _run_agy_prompt(isolated_env, model)
-        _assert_blocked_turn(res, model)
+        error_text = _assert_blocked_turn(res, model)
+        assert "guard script failed to execute" not in error_text
+        assert "Unexpected error" not in error_text
+        assert f"is not permitted. Only '{allowed_slug}' is permitted." in error_text
 
     assert isolated_env.config_path.is_file()
     assert stat.S_IMODE(isolated_env.config_path.stat().st_mode) == 0o600
