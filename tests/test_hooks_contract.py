@@ -78,6 +78,7 @@ PY39_STDLIB_MODULES = frozenset(
         "dataclasses",
         "errno",
         "json",
+        "math",
         "os",
         "pathlib",
         "re",
@@ -366,6 +367,11 @@ def test_hooks_pre_tool_use_command_live_sh(tmp_path: Path) -> None:
 
     denied_payloads = (
         b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"model":"   "}}}',
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"Model":"flash"}}}',
+        (
+            b'{"hookEventName":"PreToolUse",'
+            b'"toolCall":{"name":"swarm","args":{"action":"add","x":1e999}}}'
+        ),
         (
             b'{"hookEventName":"PreToolUse",'
             b'"toolCall":{"name":"swarm","args":{"model":"Gemini 4 Neon (XHigh)"}}}'
@@ -417,6 +423,10 @@ def test_hooks_pre_tool_use_invoke_subagent_command_live_sh(tmp_path: Path) -> N
             b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
             b'"args":{"TypeName":"research","Role":"Scan","Prompt":"Read","Model":"pro"}}}'
         ),
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","Role":"Check","Prompt":"Open","Subagents":[]}}}'
+        ),
     )
     for payload in coerced_payloads:
         res = _run_sh(subagent_cmd, payload, cwd=REPO_ROOT, env=env)
@@ -444,6 +454,10 @@ def test_hooks_pre_tool_use_invoke_subagent_command_live_sh(tmp_path: Path) -> N
     assert json.loads(inherit_res.stdout.decode("utf-8")) == {"decision": "allow"}
 
     # Disallowed / malformed payloads fail closed
+    def _reject_json_constant(token: str) -> object:
+        msg = f"Unexpected non-RFC8259 JSON constant: {token}"
+        raise ValueError(msg)
+
     denied_payloads = (
         (
             b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
@@ -453,13 +467,27 @@ def test_hooks_pre_tool_use_invoke_subagent_command_live_sh(tmp_path: Path) -> N
             b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
             b'"args":{"TypeName":"browser","Model":"gemini-4-neon-high"}}}'
         ),
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","MODEL":"flash"}}}'
+        ),
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"subagents":[{"TypeName":"browser","Model":"flash"}]}}}'
+        ),
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash","x":1e999}]}}}'
+        ),
         b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{}}}',
         b"\xff\xfe",
     )
     for bad_payload in denied_payloads:
         res = _run_sh(subagent_cmd, bad_payload, cwd=REPO_ROOT, env=env)
         assert res.returncode == 0
-        parsed = _as_str_dict(json.loads(res.stdout.decode("utf-8")))
+        parsed = _as_str_dict(
+            json.loads(res.stdout.decode("utf-8"), parse_constant=_reject_json_constant)
+        )
         assert parsed.get("decision") == "deny"
 
     # Broken symlink denies even explicit Model='inherit' without overwriting
@@ -693,6 +721,47 @@ def test_guard_runs_under_current_and_system_python_isolated(tmp_path: Path) -> 
             "decision": "allow",
             "overwrite": {"Model": "inherit"},
         }
+
+        res_empty_subagents = subprocess.run(
+            [interp, "-I", str(GUARD_SCRIPT_PATH), "pre-tool-use-invoke-subagent"],
+            input=(
+                b'{"hookEventName":"PreToolUse",'
+                b'"toolCall":{"name":"invoke_subagent",'
+                b'"args":{"TypeName":"browser","Role":"Check","Prompt":"Open","Subagents":[]}}}'
+            ),
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        assert res_empty_subagents.returncode == 0
+        assert json.loads(res_empty_subagents.stdout.decode("utf-8")) == {
+            "decision": "allow",
+            "overwrite": {"Model": "inherit"},
+        }
+
+        res_overflow_float = subprocess.run(
+            [interp, "-I", str(GUARD_SCRIPT_PATH), "pre-tool-use-invoke-subagent"],
+            input=(
+                b'{"hookEventName":"PreToolUse",'
+                b'"toolCall":{"name":"invoke_subagent",'
+                b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash","x":1e999}]}}}'
+            ),
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        assert res_overflow_float.returncode == 0
+
+        def _reject_const(token: str) -> object:
+            msg = f"Unexpected non-RFC8259 constant: {token}"
+            raise ValueError(msg)
+
+        parsed_overflow = _as_str_dict(
+            json.loads(res_overflow_float.stdout.decode("utf-8"), parse_constant=_reject_const)
+        )
+        assert parsed_overflow.get("decision") == "deny"
 
 
 def test_plugin_manifest_schema_and_assets() -> None:

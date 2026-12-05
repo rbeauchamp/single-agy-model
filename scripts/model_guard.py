@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import math
 import os
 import re
 import secrets
@@ -174,11 +175,99 @@ class ConfigError(ValueError):
 
 
 class _StrictJsonError(ValueError):
-    """Internal error raised for strict JSON policy violations (duplicates, constants, big nums)."""
+    """Internal error raised for strict JSON violations (duplicates, non-finite, big nums)."""
 
 
 class _ConfigDetailError(ValueError):
     """Internal error carrying an unformatted config read or validation detail."""
+
+
+@dataclass(frozen=True)
+class _PreToolUseArgsOk:
+    """Validated ``PreToolUse`` tool arguments object."""
+
+    args: dict[str, object]
+    kind: Literal["ok"] = "ok"
+
+
+@dataclass(frozen=True)
+class _PreToolUseArgsError:
+    """Fail-closed validation error for a ``PreToolUse`` payload envelope."""
+
+    detail: str
+    kind: Literal["error"] = "error"
+
+
+_PreToolUseArgsResult = Union[_PreToolUseArgsOk, _PreToolUseArgsError]
+
+
+@dataclass(frozen=True)
+class _SubagentSpecAllow:
+    """Subagent spec already satisfies ``Model='inherit'`` without overwrite."""
+
+    kind: Literal["allow"] = "allow"
+
+
+@dataclass(frozen=True)
+class _SubagentSpecCoerce:
+    """Subagent spec requires coercing ``Model`` to ``'inherit'``."""
+
+    kind: Literal["coerce"] = "coerce"
+
+
+@dataclass(frozen=True)
+class _SubagentSpecDeny:
+    """Subagent spec violates policy and must fail closed."""
+
+    reason: str
+    kind: Literal["deny"] = "deny"
+
+
+_SubagentSpecResult = Union[_SubagentSpecAllow, _SubagentSpecCoerce, _SubagentSpecDeny]
+
+
+@dataclass(frozen=True)
+class _SubagentsBatchEmpty:
+    """Validated ``Subagents`` batch is empty, requiring top-level ``Model`` inspection."""
+
+    kind: Literal["empty"] = "empty"
+
+
+@dataclass(frozen=True)
+class _SubagentsBatchAllow:
+    """Validated non-empty ``Subagents`` batch already satisfies ``Model='inherit'``."""
+
+    kind: Literal["allow"] = "allow"
+
+
+@dataclass(frozen=True)
+class _SubagentsBatchCoerce:
+    """Validated non-empty ``Subagents`` batch requiring a ``Subagents`` overwrite."""
+
+    subagents: list[object]
+    kind: Literal["coerce"] = "coerce"
+
+
+@dataclass(frozen=True)
+class _SubagentsBatchDeny:
+    """Invalid ``Subagents`` value or entry that must fail closed."""
+
+    reason: str
+    kind: Literal["deny"] = "deny"
+
+
+_SubagentsBatchResult = Union[
+    _SubagentsBatchEmpty,
+    _SubagentsBatchAllow,
+    _SubagentsBatchCoerce,
+    _SubagentsBatchDeny,
+]
+
+
+def _assert_never(value: NoReturn) -> NoReturn:
+    """Enforce static exhaustiveness over closed ``Literal`` and union domains."""
+    msg = f"Unhandled value: {value!r}"
+    raise AssertionError(msg)
 
 
 def _format_value_for_message(value: object) -> str:
@@ -259,11 +348,15 @@ def _parse_bounded_int(token: str) -> int:
 
 
 def _parse_bounded_float(token: str) -> float:
-    """Parse a JSON float while bounding literal length against pathological inputs."""
+    """Parse a finite JSON float while bounding literal length against pathological inputs."""
     if len(token) > MAX_JSON_NUMBER_CHARS:
         msg = f"JSON number exceeded the {MAX_JSON_NUMBER_CHARS}-character limit."
         raise _StrictJsonError(msg)
-    return float(token)
+    value = float(token)
+    if not math.isfinite(value):
+        msg = f"Non-finite JSON number {_format_value_for_message(token)} is not permitted."
+        raise _StrictJsonError(msg)
+    return value
 
 
 def _narrow_str_dict(value: object) -> dict[str, object] | None:
@@ -879,22 +972,31 @@ def evaluate_pre_invocation(
     return {}
 
 
+def _find_case_variant_key(mapping: Mapping[str, object], canonical: str) -> str | None:
+    """Return the first key in ``mapping`` that differs from ``canonical`` only by case."""
+    target = canonical.casefold()
+    for key in mapping:
+        if key != canonical and key.casefold() == target:
+            return key
+    return None
+
+
 def _extract_pre_tool_use_args(
     payload: object,
     expected_tool_name: str,
-) -> tuple[dict[str, object] | None, str | None]:
-    """Validate PreToolUse envelope and return ``(tool_args, error_detail)``."""
+) -> _PreToolUseArgsResult:
+    """Validate PreToolUse envelope and return a discriminated args or error result."""
     data = _narrow_str_dict(payload)
     if data is None:
-        return None, "Invalid PreToolUse payload: expected a JSON object."
+        return _PreToolUseArgsError(detail="Invalid PreToolUse payload: expected a JSON object.")
 
     event_error = _validate_hook_event(data, EXPECTED_PRE_TOOL_USE_EVENT)
     if event_error is not None:
-        return None, event_error
+        return _PreToolUseArgsError(detail=event_error)
 
     tool_call = _narrow_str_dict(data.get("toolCall"))
     if tool_call is None:
-        return None, "Missing or invalid 'toolCall' object."
+        return _PreToolUseArgsError(detail="Missing or invalid 'toolCall' object.")
 
     tool_name = tool_call.get("name")
     if not isinstance(tool_name, str) or tool_name != expected_tool_name:
@@ -902,13 +1004,15 @@ def _extract_pre_tool_use_args(
             f"Unexpected toolCall.name {_format_value_for_message(tool_name)}; "
             f"expected '{expected_tool_name}'."
         )
-        return None, detail
+        return _PreToolUseArgsError(detail=detail)
 
     tool_args = _narrow_str_dict(tool_call.get("args"))
     if tool_args is None:
-        return None, f"Missing or invalid 'toolCall.args' object for {expected_tool_name}."
+        return _PreToolUseArgsError(
+            detail=f"Missing or invalid 'toolCall.args' object for {expected_tool_name}."
+        )
 
-    return tool_args, None
+    return _PreToolUseArgsOk(args=tool_args)
 
 
 def evaluate_pre_tool_use_swarm(
@@ -916,11 +1020,19 @@ def evaluate_pre_tool_use_swarm(
     allowed_slug: str,
 ) -> PreToolUseAllowResponse | PreToolUseDenyResponse:
     """Evaluate a ``PreToolUse`` payload for ``swarm`` against the configured model slug."""
-    tool_args, envelope_error = _extract_pre_tool_use_args(payload, EXPECTED_SWARM_TOOL_NAME)
-    if envelope_error is not None or tool_args is None:
-        detail = envelope_error or "Invalid PreToolUse payload."
+    extracted = _extract_pre_tool_use_args(payload, EXPECTED_SWARM_TOOL_NAME)
+    if extracted.kind == "error":
         return _deny_swarm(
-            f"{detail} Only '{allowed_slug}' or an inherited model (omitted/empty) is permitted."
+            f"{extracted.detail} Only '{allowed_slug}' or an inherited model "
+            "(omitted/empty) is permitted."
+        )
+    tool_args = extracted.args
+
+    model_variant = _find_case_variant_key(tool_args, "model")
+    if model_variant is not None:
+        return _deny_swarm(
+            f"Unexpected swarm argument {_format_value_for_message(model_variant)}; "
+            f"use canonical 'model' with '{allowed_slug}' or omit it to inherit."
         )
 
     if "model" not in tool_args or tool_args["model"] is None:
@@ -947,22 +1059,18 @@ def evaluate_pre_tool_use_swarm(
 def _inspect_subagent_model_spec(
     spec: dict[str, object],
     allowed_slug: str,
-) -> tuple[bool, str | None]:
-    """Validate a subagent spec and return ``(needs_inherit_overwrite, error_detail)``."""
-    if "model" in spec:
-        lower_model = spec["model"]
-        if lower_model is not None and (
-            not isinstance(lower_model, str) or lower_model not in {"", SUBAGENT_INHERIT_MODEL}
-        ):
-            msg = (
-                f"Unexpected subagent 'model' argument "
-                f"({_format_value_for_message(lower_model)}). "
-                f"Use Model='{SUBAGENT_INHERIT_MODEL}' to inherit '{allowed_slug}'."
-            )
-            return False, msg
+) -> _SubagentSpecResult:
+    """Validate a subagent spec and return an allow, coerce, or deny outcome."""
+    model_variant = _find_case_variant_key(spec, "Model")
+    if model_variant is not None:
+        msg = (
+            f"Unexpected subagent argument {_format_value_for_message(model_variant)}; "
+            f"use canonical Model='{SUBAGENT_INHERIT_MODEL}' to inherit '{allowed_slug}'."
+        )
+        return _SubagentSpecDeny(reason=msg)
 
     if "Model" not in spec or spec["Model"] is None or spec["Model"] == "":
-        return True, None
+        return _SubagentSpecCoerce()
 
     requested = spec["Model"]
     if not isinstance(requested, str):
@@ -971,55 +1079,80 @@ def _inspect_subagent_model_spec(
             f"({_format_value_for_message(requested)}). "
             f"Only '{SUBAGENT_INHERIT_MODEL}' is permitted to inherit '{allowed_slug}'."
         )
-        return False, msg
+        return _SubagentSpecDeny(reason=msg)
 
     if requested == SUBAGENT_INHERIT_MODEL:
-        return False, None
+        return _SubagentSpecAllow()
 
     if requested in COERCIBLE_SUBAGENT_TIERS:
-        return True, None
+        return _SubagentSpecCoerce()
 
     msg = (
         f"Subagent Model {_format_value_for_message(requested)} is not permitted. "
         f"Only '{SUBAGENT_INHERIT_MODEL}' is permitted to inherit '{allowed_slug}'."
     )
-    return False, msg
+    return _SubagentSpecDeny(reason=msg)
 
 
 def _evaluate_subagents_batch(
     raw_subagents: object,
     allowed_slug: str,
-) -> tuple[list[object] | None, str | None]:
-    """Validate a batched ``Subagents`` list, returning ``(coerced_list_or_none, error)``."""
+) -> _SubagentsBatchResult:
+    """Validate a batched ``Subagents`` list and return a discriminated batch outcome."""
     if not isinstance(raw_subagents, list):
         msg = (
             f"Invalid 'Subagents' argument ({_format_value_for_message(raw_subagents)}): "
             f"expected a list of subagent specs inheriting '{allowed_slug}'."
         )
-        return None, msg
+        return _SubagentsBatchDeny(reason=msg)
+
+    raw_items = cast("list[object]", raw_subagents)
+    if not raw_items:
+        return _SubagentsBatchEmpty()
 
     updated_specs: list[object] = []
     any_modified = False
-    for raw_item in cast("list[object]", raw_subagents):
+    for raw_item in raw_items:
         spec = _narrow_str_dict(raw_item)
         if spec is None:
             msg = (
                 f"Invalid entry in 'Subagents' ({_format_value_for_message(raw_item)}): "
                 f"expected a JSON object inheriting '{allowed_slug}'."
             )
-            return None, msg
-        needs_overwrite, error_detail = _inspect_subagent_model_spec(spec, allowed_slug)
-        if error_detail is not None:
-            return None, error_detail
-        if needs_overwrite:
+            return _SubagentsBatchDeny(reason=msg)
+        spec_result = _inspect_subagent_model_spec(spec, allowed_slug)
+        if spec_result.kind == "deny":
+            return _SubagentsBatchDeny(reason=spec_result.reason)
+        if spec_result.kind == "coerce":
             coerced = dict(spec)
             coerced["Model"] = SUBAGENT_INHERIT_MODEL
             updated_specs.append(coerced)
             any_modified = True
-        else:
+        elif spec_result.kind == "allow":
             updated_specs.append(spec)
+        else:
+            _assert_never(spec_result)
 
-    return (updated_specs if any_modified else None), None
+    return (
+        _SubagentsBatchCoerce(subagents=updated_specs) if any_modified else _SubagentsBatchAllow()
+    )
+
+
+def _apply_top_level_subagent_overwrite(
+    tool_args: dict[str, object],
+    allowed_slug: str,
+    overwrite: dict[str, object],
+) -> PreToolUseDenyResponse | None:
+    """Inspect top-level ``Model`` and record overwrite or return a deny response."""
+    top_result = _inspect_subagent_model_spec(tool_args, allowed_slug)
+    if top_result.kind == "deny":
+        return _deny_swarm(top_result.reason)
+    if top_result.kind == "coerce":
+        overwrite["Model"] = SUBAGENT_INHERIT_MODEL
+        return None
+    if top_result.kind == "allow":
+        return None
+    _assert_never(top_result)
 
 
 def _evaluate_batched_invoke_subagent_args(
@@ -1027,22 +1160,27 @@ def _evaluate_batched_invoke_subagent_args(
     allowed_slug: str,
 ) -> PreToolUseAllowResponse | PreToolUseOverwriteAllowResponse | PreToolUseDenyResponse:
     """Validate and coerce ``invoke_subagent`` args containing a ``Subagents`` batch."""
-    top_needs_overwrite = False
-    if "Model" in tool_args or "model" in tool_args:
-        top_needs_overwrite, top_error = _inspect_subagent_model_spec(tool_args, allowed_slug)
-        if top_error is not None:
-            return _deny_swarm(top_error)
-
-    coerced_subagents, batch_error = _evaluate_subagents_batch(
-        tool_args["Subagents"],
-        allowed_slug,
-    )
-    if batch_error is not None:
-        return _deny_swarm(batch_error)
+    batch_result = _evaluate_subagents_batch(tool_args["Subagents"], allowed_slug)
+    if batch_result.kind == "deny":
+        return _deny_swarm(batch_result.reason)
+    if batch_result.kind == "empty":
+        batch_is_empty = True
+        coerced_subagents: list[object] | None = None
+    elif batch_result.kind == "allow":
+        batch_is_empty = False
+        coerced_subagents = None
+    elif batch_result.kind == "coerce":
+        batch_is_empty = False
+        coerced_subagents = batch_result.subagents
+    else:
+        _assert_never(batch_result)
 
     overwrite: dict[str, object] = {}
-    if top_needs_overwrite:
-        overwrite["Model"] = SUBAGENT_INHERIT_MODEL
+    if batch_is_empty or len(tool_args) > 1:
+        top_deny = _apply_top_level_subagent_overwrite(tool_args, allowed_slug, overwrite)
+        if top_deny is not None:
+            return top_deny
+
     if coerced_subagents is not None:
         overwrite["Subagents"] = coerced_subagents
     if overwrite:
@@ -1055,31 +1193,38 @@ def evaluate_pre_tool_use_invoke_subagent(
     allowed_slug: str,
 ) -> PreToolUseAllowResponse | PreToolUseOverwriteAllowResponse | PreToolUseDenyResponse:
     """Evaluate a ``PreToolUse`` payload for ``invoke_subagent``, enforcing ``Model='inherit'``."""
-    tool_args, envelope_error = _extract_pre_tool_use_args(
-        payload,
-        EXPECTED_INVOKE_SUBAGENT_TOOL_NAME,
-    )
-    if envelope_error is not None or tool_args is None:
-        detail = envelope_error or "Invalid PreToolUse payload."
+    extracted = _extract_pre_tool_use_args(payload, EXPECTED_INVOKE_SUBAGENT_TOOL_NAME)
+    if extracted.kind == "error":
         return _deny_swarm(
-            f"{detail} Subagents must use Model='{SUBAGENT_INHERIT_MODEL}' "
+            f"{extracted.detail} Subagents must use Model='{SUBAGENT_INHERIT_MODEL}' "
+            f"to inherit '{allowed_slug}'."
+        )
+    tool_args = extracted.args
+
+    subagents_variant = _find_case_variant_key(tool_args, "Subagents")
+    if subagents_variant is not None:
+        return _deny_swarm(
+            f"Unexpected invoke_subagent argument {_format_value_for_message(subagents_variant)}; "
+            f"use canonical 'Subagents' and Model='{SUBAGENT_INHERIT_MODEL}' "
             f"to inherit '{allowed_slug}'."
         )
 
     if "Subagents" in tool_args:
         return _evaluate_batched_invoke_subagent_args(tool_args, allowed_slug)
 
-    needs_overwrite, error_detail = _inspect_subagent_model_spec(tool_args, allowed_slug)
-    if error_detail is not None:
-        return _deny_swarm(error_detail)
-    if needs_overwrite:
+    spec_result = _inspect_subagent_model_spec(tool_args, allowed_slug)
+    if spec_result.kind == "deny":
+        return _deny_swarm(spec_result.reason)
+    if spec_result.kind == "coerce":
         return {"decision": "allow", "overwrite": {"Model": SUBAGENT_INHERIT_MODEL}}
-    return {"decision": "allow"}
+    if spec_result.kind == "allow":
+        return {"decision": "allow"}
+    _assert_never(spec_result)
 
 
 def _serialize_response(response: HookResponse) -> str:
-    """Serialize a hook response as compact ASCII-only JSON with a trailing newline."""
-    return json.dumps(response, ensure_ascii=True, separators=(",", ":")) + "\n"
+    """Serialize a hook response as strict compact ASCII-only JSON with a trailing newline."""
+    return json.dumps(response, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n"
 
 
 def _fail_hook(mode: HookMode, message: str) -> HookResponse:
@@ -1088,7 +1233,11 @@ def _fail_hook(mode: HookMode, message: str) -> HookResponse:
         return _error_session_start(message)
     if mode == CMD_PRE_INVOCATION:
         return _block_pre_invocation(message)
-    return _deny_swarm(message)
+    if mode == CMD_PRE_TOOL_USE_SWARM:
+        return _deny_swarm(message)
+    if mode == CMD_PRE_TOOL_USE_INVOKE_SUBAGENT:
+        return _deny_swarm(message)
+    _assert_never(mode)
 
 
 def parse_mode(argv: Sequence[str]) -> HookMode | None:
@@ -1126,7 +1275,9 @@ def _dispatch_hook(
         return evaluate_pre_invocation(payload, config.allowed_slug)
     if mode == CMD_PRE_TOOL_USE_SWARM:
         return evaluate_pre_tool_use_swarm(payload, config.allowed_slug)
-    return evaluate_pre_tool_use_invoke_subagent(payload, config.allowed_slug)
+    if mode == CMD_PRE_TOOL_USE_INVOKE_SUBAGENT:
+        return evaluate_pre_tool_use_invoke_subagent(payload, config.allowed_slug)
+    _assert_never(mode)
 
 
 @overload

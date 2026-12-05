@@ -722,6 +722,8 @@ def test_load_config_rejects_oversized_file_without_overwriting(tmp_path: Path) 
         (b"null", "JSON object"),
         (b'{"model":"a","model":"b","effort":"xhigh"}', "Duplicate JSON key"),
         (b'{"model":"gemini-4-neon","effort":NaN}', "Non-standard JSON constant"),
+        (b'{"model":"gemini-4-neon","effort":1e999}', "Non-finite JSON number"),
+        (b'{"model":"gemini-4-neon","effort":-1e999}', "Non-finite JSON number"),
         (b'{"model":"gemini-4-neon","effort":"xhigh","extra":true}', "unknown key"),
         (b'{"model":"gemini-4-neon"}', "missing required key"),
         (b'{"effort":"xhigh"}', "missing required key"),
@@ -1046,6 +1048,39 @@ def test_pre_tool_use_swarm_denies_malformed_or_unexpected_tool(bad_payload: obj
     _assert_swarm_denied(resp)
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"action": "add", "name": "worker", "Model": "flash"},
+        {"action": "add", "name": "worker", "MODEL": "flash"},
+        {"action": "add", "name": "worker", "mOdEl": "flash"},
+        {"action": "add", "name": "worker", "Model": "gemini-4-neon-xhigh"},
+        {"action": "add", "name": "worker", "Model": ""},
+        {"action": "add", "name": "worker", "Model": None},
+        {
+            "action": "add",
+            "name": "worker",
+            "model": "gemini-4-neon-xhigh",
+            "Model": "flash",
+        },
+        {"action": "model", "name": "worker", "MODEL": "gemini-4-neon-high"},
+    ],
+)
+def test_pre_tool_use_swarm_denies_case_variant_model_keys(args: dict[str, object]) -> None:
+    """Non-canonical case variants of 'model' in swarm args fail closed."""
+    payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "id": "toolu_case",
+            "name": "swarm",
+            "args": args,
+        },
+    }
+    resp = guard.evaluate_pre_tool_use_swarm(payload, "gemini-4-neon-xhigh")
+    reason = _assert_swarm_denied(resp)
+    assert "gemini-4-neon-xhigh" in reason
+
+
 # --- PreToolUse (^invoke_subagent$) Coercion & Fail-Closed Tests ---
 
 
@@ -1055,9 +1090,6 @@ def test_pre_tool_use_swarm_denies_malformed_or_unexpected_tool(bad_payload: obj
         {"TypeName": "browser", "Role": "Browser Check", "Prompt": "Open page", "Model": "inherit"},
         {"TypeName": "research", "Role": "Code Reader", "Prompt": "Inspect", "Model": "inherit"},
         {"TypeName": "self", "Role": "Helper", "Prompt": "Work", "Model": "inherit"},
-        {"TypeName": "browser", "Model": "inherit", "model": None},
-        {"TypeName": "browser", "Model": "inherit", "model": ""},
-        {"TypeName": "browser", "Model": "inherit", "model": "inherit"},
     ],
 )
 def test_pre_tool_use_invoke_subagent_allows_explicit_inherit_without_overwrite(
@@ -1149,11 +1181,14 @@ def test_pre_tool_use_invoke_subagent_denies_invalid_or_unknown_model(
     assert "gemini-4-neon-xhigh" in reason
 
 
-@pytest.mark.parametrize("bad_lower", ["flash", "pro", "gemini-4-neon-high", 123, True, [], {}])
+@pytest.mark.parametrize(
+    "bad_lower",
+    ["flash", "pro", "gemini-4-neon-high", "inherit", "", None, 123, True, [], {}],
+)
 def test_pre_tool_use_invoke_subagent_denies_unexpected_lowercase_model_arg(
     bad_lower: object,
 ) -> None:
-    """Unexpected non-inherit lowercase 'model' argument fails closed."""
+    """Non-canonical lowercase 'model' argument in invoke_subagent always fails closed."""
     payload: dict[str, object] = {
         "hookEventName": "PreToolUse",
         "toolCall": {
@@ -1162,7 +1197,68 @@ def test_pre_tool_use_invoke_subagent_denies_unexpected_lowercase_model_arg(
         },
     }
     resp = guard.evaluate_pre_tool_use_invoke_subagent(payload, "gemini-4-neon-xhigh")
-    _assert_swarm_denied(resp)
+    reason = _assert_swarm_denied(resp)
+    assert "gemini-4-neon-xhigh" in reason
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        # Top-level non-canonical case variants of 'Model'
+        {"TypeName": "browser", "MODEL": "flash"},
+        {"TypeName": "browser", "mOdEl": "flash"},
+        {"TypeName": "browser", "MoDeL": "inherit"},
+        {"TypeName": "browser", "Model": "inherit", "MODEL": "flash"},
+        {"TypeName": "browser", "model": "inherit"},
+        {"TypeName": "browser", "model": ""},
+        {"TypeName": "browser", "model": None},
+        # Batched item non-canonical case variants of 'Model'
+        {"Subagents": [{"TypeName": "browser", "MODEL": "flash"}]},
+        {"Subagents": [{"TypeName": "browser", "mOdEl": "inherit"}]},
+        {"Subagents": [{"TypeName": "browser", "Model": "inherit", "MODEL": "flash"}]},
+        {"Subagents": [{"TypeName": "browser", "Model": "inherit", "model": ""}]},
+        {"Subagents": [{"TypeName": "browser", "Model": "inherit", "model": None}]},
+        {"Subagents": [{"TypeName": "browser", "Model": "inherit", "model": "inherit"}]},
+        # Top-level non-canonical case variants alongside canonical Subagents
+        {
+            "MODEL": "flash",
+            "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
+        },
+        {
+            "Model": "inherit",
+            "model": "inherit",
+            "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
+        },
+        {
+            "model": "",
+            "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
+        },
+        # Non-canonical case variants of 'Subagents'
+        {"subagents": [{"TypeName": "browser", "Model": "flash"}]},
+        {"SUBAGENTS": [{"TypeName": "browser", "Model": "inherit"}]},
+        {"SubAgents": []},
+        {"\u017fubagents": [{"TypeName": "browser", "Model": "flash"}]},
+        {
+            "Model": "inherit",
+            "subagents": [{"TypeName": "browser", "Model": "flash"}],
+        },
+        {
+            "Subagents": [{"TypeName": "browser", "Model": "inherit"}],
+            "subagents": [{"TypeName": "browser", "Model": "flash"}],
+        },
+    ],
+)
+def test_pre_tool_use_invoke_subagent_denies_case_variant_keys(
+    bad_args: dict[str, object],
+) -> None:
+    """Non-canonical case variants of 'Model' or 'Subagents' fail closed."""
+    payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {"name": "invoke_subagent", "args": bad_args},
+    }
+    resp = guard.evaluate_pre_tool_use_invoke_subagent(payload, "gemini-4-neon-xhigh")
+    reason = _assert_swarm_denied(resp)
+    assert "gemini-4-neon-xhigh" in reason
 
 
 def test_pre_tool_use_invoke_subagent_handles_batched_subagents_schema() -> None:
@@ -1256,24 +1352,45 @@ def test_pre_tool_use_invoke_subagent_denies_invalid_batched_subagents(
             {"Model": "inherit", "Subagents": []},
             {"decision": "allow"},
         ),
+        # Empty Subagents without top-level Model must coerce top-level Model to 'inherit'
         (
-            {
-                "Model": "inherit",
-                "model": "inherit",
-                "Subagents": [
-                    {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "inherit"},
-                ],
-            },
-            {"decision": "allow"},
+            {"Subagents": []},
+            {"decision": "allow", "overwrite": {"Model": "inherit"}},
         ),
         (
+            {"TypeName": "browser", "Role": "Check", "Prompt": "Open", "Subagents": []},
+            {"decision": "allow", "overwrite": {"Model": "inherit"}},
+        ),
+        # Top-level single-subagent fields coexisting with non-empty Subagents coerce top-level
+        (
             {
-                "model": "",
+                "TypeName": "browser",
+                "Role": "Check",
+                "Prompt": "Open",
                 "Subagents": [
-                    {"TypeName": "browser", "Role": "A", "Prompt": "P1", "Model": "inherit"},
+                    {"TypeName": "research", "Role": "A", "Prompt": "P1", "Model": "inherit"},
                 ],
             },
             {"decision": "allow", "overwrite": {"Model": "inherit"}},
+        ),
+        (
+            {
+                "TypeName": "browser",
+                "Role": "Check",
+                "Prompt": "Open",
+                "Subagents": [
+                    {"TypeName": "research", "Role": "A", "Prompt": "P1", "Model": "flash"},
+                ],
+            },
+            {
+                "decision": "allow",
+                "overwrite": {
+                    "Model": "inherit",
+                    "Subagents": [
+                        {"TypeName": "research", "Role": "A", "Prompt": "P1", "Model": "inherit"},
+                    ],
+                },
+            },
         ),
         # Top-level Model='inherit' with coercible Subagents overwrites Subagents only
         (
@@ -1512,6 +1629,8 @@ def test_run_hook_reflects_live_config_edits_immediately_after_auto_bootstrap(
         b'{"modelName":"claude-opus-5-5-low","modelName":"gemini-4-neon-xhigh"}',
         b'{"modelName": NaN}',
         b'{"modelName": Infinity}',
+        b'{"modelName":"gemini-4-neon-xhigh","x":1e999}',
+        b'{"modelName":"gemini-4-neon-xhigh","x":-1e999}',
         (b"[" * 2000) + (b"]" * 2000),
     ],
 )
@@ -1615,6 +1734,86 @@ def test_run_hook_rejects_huge_json_integer_and_float_fast(tmp_path: Path) -> No
     msg_float = _assert_pre_invocation_blocked(resp_float)
     assert "character limit" in msg_float
     assert elapsed_float < 1.0
+
+
+@pytest.mark.parametrize("overflow_literal", [b"1e999", b"-1e999", b"1e309", b"-1e309"])
+def test_main_rejects_overflow_floats_and_never_emits_infinity_json(
+    tmp_path: Path,
+    overflow_literal: bytes,
+) -> None:
+    """Overflow float literals fail closed and never leak Infinity into overwrite JSON."""
+    cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
+    payload = (
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+        b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash","x":'
+        + overflow_literal
+        + b"}]}}}"
+    )
+
+    def _reject_constant(token: str) -> object:
+        msg = f"Unexpected non-RFC8259 JSON constant: {token}"
+        raise ValueError(msg)
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    rc = guard.main(
+        argv=["model_guard.py", "pre-tool-use-invoke-subagent"],
+        stdin_stream=io.BytesIO(payload),
+        stdout_stream=stdout,
+        stderr_stream=stderr,
+        config_path=cfg_path,
+    )
+    assert rc == 0
+    assert stderr.getvalue() == ""
+    raw_out = stdout.getvalue()
+    parsed = _as_str_dict(json.loads(raw_out, parse_constant=_reject_constant))
+    assert parsed.get("decision") == "deny"
+    reason = parsed.get("reason")
+    assert isinstance(reason, str)
+    assert "Non-finite JSON number" in reason
+
+
+def test_parse_json_payload_accepts_valid_finite_floats() -> None:
+    """Ordinary finite JSON floats (including underflow to 0.0 and 1e308) remain permitted."""
+    parsed = guard.parse_json_payload(
+        b'{"a":1.5,"b":-0.0,"c":1e-999,"d":1e308,"modelName":"gemini-4-neon-xhigh"}'
+    )
+    assert parsed["a"] == 1.5
+    assert parsed["c"] == 0.0
+    assert parsed["d"] == 1e308
+
+
+@pytest.mark.parametrize("bad_float", [float("inf"), float("-inf"), float("nan")])
+def test_main_response_serializer_rejects_non_finite_floats(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_float: float,
+) -> None:
+    """CLI response serialization enforces allow_nan=False and emits nothing on non-finite data."""
+    cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
+
+    def _return_non_finite(
+        mode: guard.HookMode,
+        stdin_stream: object,
+        *,
+        config_path: Path | None = None,
+        env: object = None,
+        max_stdin_bytes: int = guard.MAX_STDIN_BYTES,
+    ) -> guard.PreToolUseOverwriteAllowResponse:
+        del mode, stdin_stream, config_path, env, max_stdin_bytes
+        return {"decision": "allow", "overwrite": {"x": bad_float}}
+
+    monkeypatch.setattr(guard, "run_hook", _return_non_finite)
+    stdout = io.StringIO()
+    with pytest.raises(ValueError, match="Out of range float values"):
+        guard.main(
+            argv=["model_guard.py", "pre-tool-use-invoke-subagent"],
+            stdin_stream=io.BytesIO(b"{}"),
+            stdout_stream=stdout,
+            stderr_stream=io.StringIO(),
+            config_path=cfg_path,
+        )
+    assert stdout.getvalue() == ""
 
 
 def test_run_hook_fails_closed_on_stream_os_error(tmp_path: Path) -> None:

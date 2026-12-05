@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+import model_guard as guard
 import pytest
 
 if TYPE_CHECKING:
@@ -238,23 +240,95 @@ def test_e2e_zero_step_auto_bootstrap_happy_path_and_live_edit(
     assert isolated_env.config_path.read_text(encoding="utf-8") == edited
 
 
+def _list_live_agy_model_slugs() -> list[str]:
+    """Query ``agy models`` and return unique model slugs in catalog order."""
+    res = subprocess.run(
+        [_resolve_agy_binary(), "models"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"agy models failed: stdout={res.stdout} stderr={res.stderr}"
+
+    slugs: list[str] = []
+    seen: set[str] = set()
+    for line in res.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        candidate = stripped.split()[0]
+        if re.fullmatch(r"[a-z0-9][a-z0-9._-]*", candidate, re.ASCII) is None:
+            continue
+        if candidate not in seen:
+            seen.add(candidate)
+            slugs.append(candidate)
+
+    assert slugs, f"agy models returned no parseable model slugs: stdout={res.stdout!r}"
+    return slugs
+
+
+def _model_family_key(slug: str, default_model: str) -> str:
+    """Group a live model slug into a coarse family bucket for multi-family E2E coverage."""
+    if slug.startswith(f"{default_model}-"):
+        return "same-model-other-effort"
+    if "orchestrator" in slug:
+        return "orchestrator"
+    parts = slug.split("-")
+    return "-".join(parts[:3]) if len(parts) >= 3 else slug
+
+
+def _select_live_disallowed_models(default_model: str, allowed_slug: str) -> list[str]:
+    """Select representative live disallowed model slugs spanning distinct catalog families."""
+    available = _list_live_agy_model_slugs()
+    assert allowed_slug in available, (
+        f"Expected bundled seed model {allowed_slug!r} in live agy models: {available}"
+    )
+
+    same_model_other_efforts = [
+        slug for slug in available if slug != allowed_slug and slug.startswith(f"{default_model}-")
+    ]
+    selected: list[str] = []
+    covered_families: set[str] = set()
+
+    if same_model_other_efforts:
+        selected.append(same_model_other_efforts[0])
+        if len(same_model_other_efforts) > 1:
+            selected.append(same_model_other_efforts[-1])
+        covered_families.add("same-model-other-effort")
+
+    for slug in available:
+        if slug == allowed_slug or slug in selected:
+            continue
+        family = _model_family_key(slug, default_model)
+        if family in covered_families:
+            continue
+        covered_families.add(family)
+        selected.append(slug)
+
+    assert len(selected) >= 3, f"Expected >=3 live disallowed models, got {selected}"
+    assert len(covered_families) >= 3, (
+        f"Expected >=3 distinct disallowed model families, got {covered_families} from {available}"
+    )
+    if same_model_other_efforts:
+        assert any(slug.startswith(f"{default_model}-") for slug in selected)
+    if any("orchestrator" in slug and slug != allowed_slug for slug in available):
+        assert any("orchestrator" in slug for slug in selected)
+    default_vendor = default_model.split("-", maxsplit=1)[0]
+    if any(not slug.startswith(f"{default_vendor}-") for slug in available):
+        assert any(not slug.startswith(f"{default_vendor}-") for slug in selected)
+    return selected
+
+
 def test_e2e_zero_step_auto_bootstrap_blocks_non_default_models(
     isolated_env: IsolatedEnv,
 ) -> None:
     """Fresh empty XDG_CONFIG_HOME bootstraps config.json and blocks disallowed models pre-turn."""
     assert not isolated_env.config_path.exists()
 
-    # Gate check first on a non-xhigh Gemini model, then test other disallowed families/efforts
-    disallowed_models = (
-        "gemini-4-neon-high",
-        "gemini-4-neon-low",
-        "gemini-4-carbon-high",
-        "gemini-3.8-flash-high",
-        "gemini-pro-orchestrator-neon",
-        "claude-opus-5-5-low",
-        "claude-sonnet-5-5-low",
-        "gpt-oss-120b-medium",
-    )
+    seed_path = REPO_ROOT / "scripts" / "default_config.json"
+    seed = guard.parse_config_bytes(guard.read_config_bytes(seed_path), seed_path)
+    disallowed_models = _select_live_disallowed_models(seed.model, seed.allowed_slug)
     for model in disallowed_models:
         res = _run_agy_prompt(isolated_env, model)
         _assert_blocked_turn(res, model)
