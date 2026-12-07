@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from typing import cast
 from xml.etree import ElementTree as ET
@@ -26,6 +27,7 @@ DEFAULT_CONFIG_PATH = REPO_ROOT / "scripts" / "default_config.json"
 LOGO_SVG_PATH = REPO_ROOT / "assets" / "logo.svg"
 RULES_AGENTS_PATH = REPO_ROOT / "rules" / "AGENTS.md"
 README_PATH = REPO_ROOT / "README.md"
+RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 
 # Construct forbidden workstation home-path prefixes dynamically so this test file itself
 # stays scanned by test_no_hardcoded_local_paths_in_repo without exclusions.
@@ -1174,3 +1176,232 @@ def test_readme_standalone_swarm_hooks_shellcheck() -> None:
             timeout=15,
         )
         assert res.returncode == 0, f"shellcheck failed:\n{res.stdout}\n{res.stderr}"
+
+
+def _line_indent(line: str) -> int | None:
+    """Return leading space count for non-blank lines, or None for blank lines."""
+    if not line.strip():
+        return None
+    return len(line) - len(line.lstrip(" "))
+
+
+def _yaml_mapping_bounds(lines: list[str], anchor_idx: int, key_indent: int) -> tuple[int, int]:
+    """Return [start, end) line indices for the YAML mapping containing anchor_idx."""
+    start = anchor_idx
+    while start > 0:
+        indent = _line_indent(lines[start - 1])
+        if indent is not None and indent < key_indent:
+            break
+        start -= 1
+
+    end = anchor_idx + 1
+    while end < len(lines):
+        indent = _line_indent(lines[end])
+        if indent is not None and indent < key_indent:
+            break
+        end += 1
+    return start, end
+
+
+def _extract_release_prepare_run_script() -> str:
+    """Extract and dedent the ``run`` block scalar of the ``id: prepare`` step in release.yml."""
+    lines = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8").splitlines()
+    id_matches = [
+        (idx, len(match.group(1)))
+        for idx, line in enumerate(lines)
+        if (match := re.fullmatch(r"(\s+(?:-\s+)?)id:\s*prepare\s*", line)) is not None
+    ]
+    assert len(id_matches) == 1, "Expected exactly one 'id: prepare' step in release.yml."
+    id_idx, key_indent = id_matches[0]
+    step_start, step_end = _yaml_mapping_bounds(lines, id_idx, key_indent)
+
+    run_header = re.compile(rf"^ {{{key_indent}}}run:\s*\|[+-]?\s*$")
+    run_indices = [idx for idx in range(step_start, step_end) if run_header.match(lines[idx])]
+    assert len(run_indices) == 1, "Expected one 'run: |' block in release.yml prepare step."
+
+    block_lines: list[str] = []
+    for line in lines[run_indices[0] + 1 : step_end]:
+        indent = _line_indent(line)
+        if indent is not None and indent <= key_indent:
+            break
+        block_lines.append(line)
+    return textwrap.dedent("\n".join(block_lines))
+
+
+def _extract_release_metadata_verifier() -> str:
+    """Extract the TAG metadata verification Python heredoc from release.yml's prepare step."""
+    prepare_run = _extract_release_prepare_run_script()
+    heredocs = list(
+        re.finditer(
+            r'^TAG="(?:\$TAG|\$\{TAG\})"\s+python3\s+-\s+<<\'([A-Za-z_][A-Za-z0-9_]*)\'\n'
+            r"(.*?)\n\1$",
+            prepare_run,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+    )
+    assert len(heredocs) == 1, (
+        "Expected exactly one TAG-only python3 verification heredoc in release.yml prepare step."
+    )
+    return f"{heredocs[0].group(2)}\n"
+
+
+def _render_fixture_readme(release_badge: str | None) -> str:
+    """Build a realistic README.md fixture with an optional Latest Release badge."""
+    badges = [
+        (
+            "[![CI](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml/"
+            "badge.svg)](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml)"
+        ),
+    ]
+    if release_badge is not None:
+        badges.append(release_badge)
+    badges.extend(
+        [
+            (
+                "[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)]"
+                "(#invariants-to-preserve-when-enhancing)"
+            ),
+            "[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)",
+        ]
+    )
+    releases_url = "https://github.com/rbeauchamp/single-agy-model/releases/latest"
+    return (
+        "# Single AGY Model\n\n"
+        + " ".join(badges)
+        + f"\n\nSee [GitHub Releases]({releases_url}) for release v1.2.3.\n"
+    )
+
+
+def _write_release_fixture(
+    fixture_dir: Path,
+    *,
+    readme_text: str,
+    plugin_version: str = "1.2.3",
+    pyproject_version: str = "1.2.3",
+) -> None:
+    """Populate disposable plugin.json, pyproject.toml, and README.md release fixtures."""
+    fixture_dir.mkdir(parents=True, exist_ok=True)
+    (fixture_dir / "plugin.json").write_text(
+        json.dumps({"name": "single-agy-model", "version": plugin_version}) + "\n",
+        encoding="utf-8",
+    )
+    (fixture_dir / "pyproject.toml").write_text(
+        f'[project]\nname = "single-agy-model"\nversion = "{pyproject_version}"\n',
+        encoding="utf-8",
+    )
+    (fixture_dir / "README.md").write_text(readme_text, encoding="utf-8")
+
+
+def _run_release_metadata_verifier(
+    verifier_script: str,
+    *,
+    cwd: Path,
+    tag: str,
+) -> subprocess.CompletedProcess[str]:
+    """Execute the extracted release.yml metadata verifier script against cwd."""
+    env = dict(os.environ)
+    env["TAG"] = tag
+    return subprocess.run(
+        [sys.executable, "-"],
+        input=verifier_script,
+        cwd=cwd,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+
+
+def test_readme_release_badge_is_static_and_guarded(tmp_path: Path) -> None:
+    """README uses a static SemVer release badge enforced by tests and executable release.yml."""
+    readme_text = README_PATH.read_text(encoding="utf-8")
+    assert "img.shields.io/github/" not in readme_text.lower(), (
+        "Avoid dynamic img.shields.io/github/ badges in README.md; GitHub Camo intermittently "
+        "returns HTTP 504 on cold API misses."
+    )
+    badge_pattern = re.compile(
+        r"\[!\[Latest Release\]\("
+        r"https://img\.shields\.io/badge/release-"
+        r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-blue"
+        r"\)\]\(https://github\.com/rbeauchamp/single-agy-model/releases/latest\)",
+        re.ASCII,
+    )
+    matches = badge_pattern.findall(readme_text)
+    assert len(matches) == 1, (
+        "README.md must include exactly one static SemVer Latest Release badge linking to "
+        "/releases/latest."
+    )
+
+    verifier_script = _extract_release_metadata_verifier()
+    tag = "v1.2.3"
+    matching_badge = (
+        "[![Latest Release](https://img.shields.io/badge/release-v1.2.3-blue)]"
+        "(https://github.com/rbeauchamp/single-agy-model/releases/latest)"
+    )
+
+    ok_dir = tmp_path / "matching"
+    _write_release_fixture(ok_dir, readme_text=_render_fixture_readme(matching_badge))
+    ok_res = _run_release_metadata_verifier(verifier_script, cwd=ok_dir, tag=tag)
+    assert ok_res.returncode == 0, f"Expected exit 0 for matching metadata:\n{ok_res.stderr}"
+
+    bad_readme_cases: tuple[tuple[str, str | None], ...] = (
+        (
+            "stale-tag",
+            (
+                "[![Latest Release](https://img.shields.io/badge/release-v1.1.0-blue)]"
+                "(https://github.com/rbeauchamp/single-agy-model/releases/latest)"
+            ),
+        ),
+        (
+            "dynamic-shields-github-badge",
+            (
+                "[![Latest Release]"
+                "(https://img.shields.io/github/v/release/rbeauchamp/single-agy-model)]"
+                "(https://github.com/rbeauchamp/single-agy-model/releases/latest)"
+            ),
+        ),
+        (
+            "wrong-link-target",
+            (
+                "[![Latest Release](https://img.shields.io/badge/release-v1.2.3-blue)]"
+                "(https://github.com/rbeauchamp/single-agy-model/releases)"
+            ),
+        ),
+        ("missing-release-badge", None),
+    )
+    for case_name, bad_badge in bad_readme_cases:
+        case_dir = tmp_path / case_name
+        _write_release_fixture(case_dir, readme_text=_render_fixture_readme(bad_badge))
+        res = _run_release_metadata_verifier(verifier_script, cwd=case_dir, tag=tag)
+        assert res.returncode != 0, f"{case_name}: expected non-zero exit"
+        assert "Traceback" not in res.stderr, f"{case_name}: unexpected traceback:\n{res.stderr}"
+        assert "README.md" in res.stderr, f"{case_name}: expected README.md error:\n{res.stderr}"
+        assert "badge" in res.stderr.lower(), f"{case_name}: expected badge error:\n{res.stderr}"
+        assert tag in res.stderr, f"{case_name}: expected tag {tag!r} in error:\n{res.stderr}"
+
+    plugin_mismatch_dir = tmp_path / "plugin-mismatch"
+    _write_release_fixture(
+        plugin_mismatch_dir,
+        readme_text=_render_fixture_readme(matching_badge),
+        plugin_version="1.2.2",
+    )
+    plugin_res = _run_release_metadata_verifier(verifier_script, cwd=plugin_mismatch_dir, tag=tag)
+    assert plugin_res.returncode != 0
+    assert "Traceback" not in plugin_res.stderr
+    assert "plugin.json" in plugin_res.stderr
+
+    pyproject_mismatch_dir = tmp_path / "pyproject-mismatch"
+    _write_release_fixture(
+        pyproject_mismatch_dir,
+        readme_text=_render_fixture_readme(matching_badge),
+        pyproject_version="1.2.2",
+    )
+    pyproject_res = _run_release_metadata_verifier(
+        verifier_script,
+        cwd=pyproject_mismatch_dir,
+        tag=tag,
+    )
+    assert pyproject_res.returncode != 0
+    assert "Traceback" not in pyproject_res.stderr
+    assert "pyproject.toml" in pyproject_res.stderr

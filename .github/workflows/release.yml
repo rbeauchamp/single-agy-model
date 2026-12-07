@@ -1,6 +1,6 @@
 # Publishes a GitHub Release when a v* tag is pushed, after the tag passes the full CI
 # workflow (.github/workflows/ci.yml), canonical SemVer + exact version matching against
-# both plugin.json and pyproject.toml, origin/main ancestry verification, exact remote tag
+# plugin.json, pyproject.toml, and README.md's static release badge, origin/main ancestry verification, exact remote tag
 # binding, GitHub-verified annotated tag signature + signed tag-name binding, deterministic
 # distributable archive packaging with SHA256SUMS.txt, and SLSA build provenance attestation
 # on ubuntu-24.04. Preventing tag updates or deletions between verification and publication
@@ -107,7 +107,11 @@ jobs:
           import json
           import os
           import re
-          import tomllib
+
+          try:
+              import tomllib
+          except ModuleNotFoundError:
+              import tomli as tomllib
 
           tag = os.environ["TAG"]
           if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag, re.ASCII):
@@ -136,6 +140,17 @@ jobs:
               )
           if pyproject_version != tag_version:
               raise SystemExit(f"Tag version {tag_version!r} does not match pyproject.toml version {pyproject_version!r}")
+
+          with open("README.md", encoding="utf-8") as fh:
+              readme_text = fh.read()
+          expected_badge = (
+              f"[![Latest Release](https://img.shields.io/badge/release-{tag}-blue)]"
+              "(https://github.com/rbeauchamp/single-agy-model/releases/latest)"
+          )
+          if expected_badge not in readme_text:
+              raise SystemExit(
+                  f"README.md is missing static release badge matching tag {tag!r}: expected {expected_badge!r}"
+              )
           PY
           EXACT_REF="refs/tags/${TAG}"
           if ! git check-ref-format "$EXACT_REF"; then
