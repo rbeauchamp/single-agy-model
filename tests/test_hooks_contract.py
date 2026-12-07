@@ -1174,3 +1174,31 @@ def test_readme_standalone_swarm_hooks_shellcheck() -> None:
             timeout=15,
         )
         assert res.returncode == 0, f"shellcheck failed:\n{res.stdout}\n{res.stderr}"
+
+
+def test_readme_release_badge_is_static_and_guarded() -> None:
+    """README uses a static SemVer release badge guarded by tests and release.yml."""
+    readme_text = README_PATH.read_text(encoding="utf-8")
+    assert "img.shields.io/github/" not in readme_text, (
+        "Avoid dynamic img.shields.io/github/ badges in README.md; GitHub Camo intermittently "
+        "returns HTTP 504 on cold API misses."
+    )
+    badge_pattern = re.compile(
+        r"\[!\[Latest Release\]\("
+        r"https://img\.shields\.io/badge/release-"
+        r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-blue"
+        r"\)\]\(https://github\.com/rbeauchamp/single-agy-model/releases/latest\)",
+        re.ASCII,
+    )
+    matches = badge_pattern.findall(readme_text)
+    assert len(matches) == 1, (
+        "README.md must include exactly one static SemVer Latest Release badge linking to "
+        "/releases/latest."
+    )
+
+    release_workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "https://img.shields.io/badge/release-{tag}-blue" in release_workflow, (
+        "release.yml must verify README.md's static release badge matches the pushed release tag."
+    )

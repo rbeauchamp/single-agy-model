@@ -1,6 +1,6 @@
 # Single AGY Model
 
-[![CI](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml/badge.svg)](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/rbeauchamp/single-agy-model)](https://github.com/rbeauchamp/single-agy-model/releases) [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](#invariants-to-preserve-when-enhancing) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml/badge.svg)](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/badge/release-v1.2.0-blue)](https://github.com/rbeauchamp/single-agy-model/releases/latest) [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](#invariants-to-preserve-when-enhancing) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 An Antigravity plugin that strictly enforces **one locally configured model and reasoning effort** across Antigravity CLI (`agy`), Antigravity App, and IDE sessions. Installation takes **1 command** with zero manual config creation: on first run, the plugin automatically creates `~/.config/single-agy-model/config.json` from its bundled initial seed (`{"model": "gemini-4-neon", "effort": "xhigh"}`), and any later edit to that single local SSOT file takes effect immediately on the next turn without releasing, reinstalling, or restarting anything.
 
