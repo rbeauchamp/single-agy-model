@@ -107,7 +107,11 @@ jobs:
           import json
           import os
           import re
-          import tomllib
+
+          try:
+              import tomllib
+          except ModuleNotFoundError:
+              import tomli as tomllib
 
           tag = os.environ["TAG"]
           if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag, re.ASCII):
