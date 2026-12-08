@@ -1077,6 +1077,331 @@ def test_rule3_allows_non_swallowing_try_blocks(source: str) -> None:
             ),
             [7],
         ),
+        (
+            (
+                "def test_in_loop_expected_zeroed(xs: list[int]) -> None:\n"
+                "    expected = 3\n"
+                "    checked = 0\n"
+                "    for x in xs:\n"
+                "        expected = 0\n"
+                "        if x > 0:\n"
+                "            checked += 1\n"
+                "            assert x < 10\n"
+                "    assert checked == expected\n"
+            ),
+            [8],
+        ),
+        (
+            (
+                "def test_in_loop_target_clobbers_expected(xs: list[int]) -> None:\n"
+                "    expected = 3\n"
+                "    checked = 0\n"
+                "    for expected in xs:\n"
+                "        if expected > 0:\n"
+                "            checked += 1\n"
+                "            assert expected < 10\n"
+                "    assert checked == expected\n"
+            ),
+            [7],
+        ),
+        (
+            (
+                "def test_in_loop_clear_invalidates_len_bound(xs: list[int]) -> None:\n"
+                "    assert xs\n"
+                "    checked = 0\n"
+                "    for x in list(xs):\n"
+                "        xs.clear()\n"
+                "        if x > 0:\n"
+                "            checked += 1\n"
+                "            assert x < 10\n"
+                "    assert checked == len(xs)\n"
+            ),
+            [8],
+        ),
+        (
+            (
+                "def test_in_loop_dict_clear_invalidates_all_values(xs: list[int]) -> None:\n"
+                '    counts = {"pos": 0, "neg": 0}\n'
+                "    for x in xs:\n"
+                "        if x == 0:\n"
+                "            counts.clear()\n"
+                "        elif x > 0:\n"
+                '            counts["pos"] += 1\n'
+                "            assert x < 10\n"
+                "        else:\n"
+                '            counts["neg"] += 1\n'
+                "            assert x < 0\n"
+                "    assert all(v > 0 for v in counts.values())\n"
+            ),
+            [8, 11],
+        ),
+        (
+            (
+                "def test_try_orelse_clobbers_witness(xs: list[int]) -> None:\n"
+                "    checked = 0\n"
+                "    try:\n"
+                "        for x in xs:\n"
+                "            if x > 0:\n"
+                "                checked += 1\n"
+                "                assert x < 10\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        checked = 1\n"
+                "    assert checked > 0\n"
+            ),
+            [7],
+        ),
+        (
+            (
+                "def test_try_orelse_early_return(xs: list[int]) -> None:\n"
+                "    checked = 0\n"
+                "    try:\n"
+                "        for x in xs:\n"
+                "            if x > 0:\n"
+                "                checked += 1\n"
+                "                assert x < 10\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        return\n"
+                "    assert checked > 0\n"
+            ),
+            [7],
+        ),
+        (
+            (
+                "def test_outer_loop_orelse_clobber_with_break(\n"
+                "    xss: list[list[int]], flag: bool\n"
+                ") -> None:\n"
+                "    checked = 0\n"
+                "    for xs in xss:\n"
+                "        if flag:\n"
+                "            break\n"
+                "        for x in xs:\n"
+                "            if x > 0:\n"
+                "                checked += 1\n"
+                "                assert x < 10\n"
+                "    else:\n"
+                "        checked = 1\n"
+                "    assert checked > 0\n"
+            ),
+            [11],
+        ),
+        (
+            (
+                "def test_outer_loop_orelse_return_in_try(xss: list[list[int]]) -> None:\n"
+                "    checked = 0\n"
+                "    try:\n"
+                "        for xs in xss:\n"
+                "            for x in xs:\n"
+                "                if x > 0:\n"
+                "                    checked += 1\n"
+                "                    assert x < 10\n"
+                "        else:\n"
+                "            return\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "    assert checked > 0\n"
+            ),
+            [8],
+        ),
+        (
+            (
+                "def test_dynamic_set_superset_collision(xs: list[int], a: int, b: int) -> None:\n"
+                "    seen = {1}\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            seen.add(2)\n"
+                "            assert x < 10\n"
+                "    assert seen >= {a, b}\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_dynamic_set_eq_collision(xs: list[int], a: int, b: int) -> None:\n"
+                "    seen = {1}\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            seen.add(2)\n"
+                "            assert x < 10\n"
+                "    assert seen == {a, b}\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_dynamic_dict_eq_collision(xs: list[int], k1: str, k2: str) -> None:\n"
+                '    counts = {"a": 1}\n'
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            counts["b"] = 1\n'
+                "            assert x < 10\n"
+                "    assert counts == {k1: 1, k2: 1}\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_dynamic_set_len_bound(xs: list[int], a: int, b: int) -> None:\n"
+                "    checked = 1\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            checked += 1\n"
+                "            assert x < 10\n"
+                "    assert checked == len({a, b})\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_dynamic_set_len_neq_max(xs: list[int], a: int, b: int) -> None:\n"
+                "    seen = {a, b}\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            seen.add(99)\n"
+                "            assert x < 10\n"
+                "    assert len(seen) != 2\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_dynamic_dict_len_neq_max(xs: list[int], k1: str, k2: str) -> None:\n"
+                "    counts = {k1: 1, k2: 2}\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            counts["z"] = 1\n'
+                "            assert x < 10\n"
+                "    assert len(counts) != 2\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_int_bool_set_collision(xs: list[int]) -> None:\n"
+                "    seen = {1}\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            seen.add(2)\n"
+                "            assert x < 10\n"
+                "    assert seen == {1, True}\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_copy_tainted_counter(xs: list[int]) -> None:\n"
+                "    checked = 0\n"
+                "    checked += 1\n"
+                "    total = checked\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            total += 1\n"
+                "            assert x < 10\n"
+                "    assert total > 0\n"
+            ),
+            [8],
+        ),
+        (
+            (
+                "def test_copy_nonempty_list(xs: list[int]) -> None:\n"
+                "    a = [1]\n"
+                "    b = a\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            b.append(x)\n"
+                "            assert x < 10\n"
+                "    assert len(b) > 0\n"
+            ),
+            [7],
+        ),
+        (
+            (
+                "def test_copy_proven_positive(checked: int, xs: list[int]) -> None:\n"
+                "    assert checked > 0\n"
+                "    total = checked\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            total += 1\n"
+                "            assert x < 10\n"
+                "    assert total > 0\n"
+            ),
+            [7],
+        ),
+        (
+            (
+                "def test_truthy_str_init(xs: list[int]) -> None:\n"
+                '    seen = "init"\n'
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            seen += "x"\n'
+                "            assert x < 10\n"
+                "    assert seen\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_truthy_float_init(xs: list[int]) -> None:\n"
+                "    total = 1.5\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            total += 1\n"
+                "            assert x < 10\n"
+                "    assert total > 0\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_pre_assert_membership_vacuous(hits: list[str], xs: list[int]) -> None:\n"
+                '    assert "pos" in hits\n'
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            hits.append("pos")\n'
+                "            assert x < 10\n"
+                '    assert "pos" in hits\n'
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_pre_assert_eq_container_vacuous(seen: set[str], xs: list[int]) -> None:\n"
+                '    assert seen == {"pos"}\n'
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            seen.add("pos")\n'
+                "            assert x < 10\n"
+                "    assert len(seen) > 0\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_pre_assert_neq_empty_vacuous(hits: list[int], xs: list[int]) -> None:\n"
+                "    assert hits != []\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            hits.append(x)\n"
+                "            assert x < 10\n"
+                "    assert hits\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_pre_assert_set_superset_vacuous(seen: set[str], xs: list[int]) -> None:\n"
+                '    assert seen >= {"pos"}\n'
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            seen.add("pos")\n'
+                "            assert x < 10\n"
+                "    assert seen\n"
+            ),
+            [6],
+        ),
     ],
 )
 def test_rule4_rejects_unwitnessed_conditional_loop_assertions(
@@ -1278,6 +1603,24 @@ def test_rule4_rejects_unwitnessed_conditional_loop_assertions(
             "            checked += 1\n"
             "            assert y < 10\n"
             "    assert checked > 0\n"
+        ),
+        (
+            "def test_dynamic_set_exceeds_max_len(xs: list[int], a: int, b: int) -> None:\n"
+            "    seen = {a, b}\n"
+            "    for x in xs:\n"
+            "        if x > 0:\n"
+            "            seen.add(x)\n"
+            "            assert x < 10\n"
+            "    assert len(seen) >= 3\n"
+        ),
+        (
+            "def test_empty_set_eq_dynamic_set(xs: list[int], a: int, b: int) -> None:\n"
+            "    seen: set[int] = set()\n"
+            "    for x in xs:\n"
+            "        if x > 0:\n"
+            "            seen.add(x)\n"
+            "            assert x < 10\n"
+            "    assert seen == {a, b}\n"
         ),
     ],
 )
@@ -1574,6 +1917,21 @@ def test_rule5a_rejects_unseeded_random_usage(source: str, expected_line: int) -
                 "            assert rng.randint(1, 5) >= 1\n"
             ),
             5,
+        ),
+        (
+            (
+                "import random\n\n"
+                "def test_prop_loop_mutates_expected_bound() -> None:\n"
+                "    rng = random.Random(42)\n"
+                "    expected = 10\n"
+                "    hits = 0\n"
+                "    for _ in range(10):\n"
+                "        expected = 0\n"
+                "        hits += 1\n"
+                "        assert rng.randint(1, 5) >= 1\n"
+                "    assert hits == expected\n"
+            ),
+            7,
         ),
     ],
 )

@@ -27,7 +27,7 @@ import argparse
 import ast
 import contextlib
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, TextIO, Union, cast
 
@@ -73,6 +73,7 @@ _CONTAINER_MUTATION_METHODS: Final[frozenset[str]] = frozenset(
         "update",
     }
 )
+_DICT_SHRINK_METHODS: Final[frozenset[str]] = frozenset({"clear", "pop", "popitem", "subtract"})
 _IGNORED_DIR_NAMES: Final[frozenset[str]] = frozenset({"__pycache__"})
 _EMPTY_STRS: Final[frozenset[str]] = frozenset()
 _EMPTY_INTS: Final[frozenset[int]] = frozenset()
@@ -80,7 +81,7 @@ _EMPTY_INTS: Final[frozenset[int]] = frozenset()
 _FuncNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 _LoopNode = Union[ast.For, ast.AsyncFor, ast.While]
 _LiveDefs = dict[str, frozenset[_FuncNode]]
-_ConstScalar = Union[str, int, bool]
+_ConstScalar = Union[str, int]
 
 _SCOPE_BOUNDARY_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 _LOOP_NODE_TYPES = (ast.For, ast.AsyncFor, ast.While)
@@ -194,7 +195,9 @@ class _CollectionInit:
 
     kind: str
     items: frozenset[tuple[str, _ConstScalar]]
-    exact_len: int
+    min_len: int
+    max_len: int
+    exact_len: int | None
     item_counts: dict[tuple[str, _ConstScalar], int] = field(default_factory=dict)
     has_dynamic_items: bool = False
 
@@ -204,12 +207,19 @@ class _DictInit:
     """Statically known dict/Counter/defaultdict initializer."""
 
     keys: frozenset[tuple[str, _ConstScalar]]
-    exact_len: int
+    min_len: int
+    max_len: int
+    exact_len: int | None
     key_inits: dict[tuple[str, _ConstScalar], _StaticInit] = field(default_factory=dict)
     has_dynamic_keys: bool = False
 
 
 _StaticInit = Union[_IntInit, _BoolInit, _NoneInit, _CollectionInit, _DictInit]
+
+
+def _empty_static_init() -> dict[str, _StaticInit]:
+    """Return a fresh typed empty static-initializer map."""
+    return {}
 
 
 @dataclass(frozen=True)
@@ -239,9 +249,11 @@ class _PostLoopEnv:
     static_init: Mapping[str, _StaticInit]
     proven_nonempty: frozenset[str]
     proven_positive: frozenset[str]
+    pre_static_init: Mapping[str, _StaticInit] = field(default_factory=_empty_static_init)
     pre_proven_nonempty: frozenset[str] = _EMPTY_STRS
     pre_proven_positive: frozenset[str] = _EMPTY_STRS
     tainted_baseline: frozenset[str] = _EMPTY_STRS
+    shrunk_dicts: frozenset[str] = _EMPTY_STRS
 
 
 @dataclass(frozen=True)
@@ -277,17 +289,20 @@ class _LoopCheckContext:
 
 
 def _constant_key(expr: ast.expr) -> tuple[str, _ConstScalar] | None:
-    """Extract a hashable, type-tagged scalar constant key for subscript/tag tracking."""
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, (str, int, bool)):
-        return type(expr.value).__name__, expr.value
+    """Extract a hashable, Python-equality-normalized scalar constant key."""
+    if isinstance(expr, ast.Constant):
+        if isinstance(expr.value, str):
+            return "str", expr.value
+        if isinstance(expr.value, int):
+            return "int", int(expr.value)
     if (
         isinstance(expr, ast.UnaryOp)
-        and isinstance(expr.op, ast.USub)
+        and isinstance(expr.op, (ast.UAdd, ast.USub))
         and isinstance(expr.operand, ast.Constant)
         and isinstance(expr.operand.value, int)
-        and not isinstance(expr.operand.value, bool)
     ):
-        return "int", -expr.operand.value
+        val = int(expr.operand.value)
+        return "int", (-val if isinstance(expr.op, ast.USub) else val)
     return None
 
 
@@ -393,14 +408,17 @@ def _walk_expr_in_scope(node: ast.AST) -> Iterable[ast.AST]:
         stack.extend(reversed(list(ast.iter_child_nodes(cur))))
 
 
-def _mutated_call_roots_in_expr(node: ast.AST) -> frozenset[str]:
+def _mutated_call_roots_in_expr(
+    node: ast.AST,
+    methods: frozenset[str] = _CONTAINER_MUTATION_METHODS,
+) -> frozenset[str]:
     """Return root variable names mutated via container method calls inside ``node``."""
     roots: set[str] = set()
     for sub in _walk_expr_in_scope(node):
         if (
             isinstance(sub, ast.Call)
             and isinstance(sub.func, ast.Attribute)
-            and sub.func.attr in _CONTAINER_MUTATION_METHODS
+            and sub.func.attr in methods
         ):
             root = _subscript_root_name(sub.func.value)
             if root is not None:
@@ -514,6 +532,57 @@ def _all_mutated_names_in_stmts(stmts: Sequence[ast.stmt]) -> frozenset[str]:
         for block in _child_stmt_blocks(stmt):
             stack.extend(block)
     return frozenset(mutated)
+
+
+def _stmt_rebound_or_deleted_names(stmt: ast.stmt) -> set[str]:
+    """Return names rebound or key-deleted directly by one non-scope statement."""
+    names: set[str] = set(_compound_header_bindings(stmt))
+    if isinstance(stmt, (ast.Assign, ast.Import, ast.ImportFrom)):
+        names.update(_bound_names_from_stmt(stmt))
+    elif (isinstance(stmt, ast.AnnAssign) and stmt.value is not None) or (
+        isinstance(stmt, ast.AugAssign) and not isinstance(stmt.op, (ast.Add, ast.BitOr))
+    ):
+        names.update(_target_plain_names(stmt.target))
+    elif isinstance(stmt, ast.Delete):
+        names.update(_bound_names_from_stmt(stmt))
+        names.update(_stmt_target_subscript_roots(stmt))
+    return names
+
+
+def _stmt_direct_dict_shrink_names(stmt: ast.stmt) -> frozenset[str]:
+    """Return variable names rebound or shrunk by key-removing operations directly on ``stmt``."""
+    shrunk: set[str] = set()
+    headers = _compound_header_exprs(stmt)
+    expr_nodes: Sequence[ast.AST] = [stmt] if headers is None else headers
+    for expr in expr_nodes:
+        shrunk.update(_mutated_call_roots_in_expr(expr, _DICT_SHRINK_METHODS))
+        shrunk.update(_named_expr_targets_in_expr(expr))
+
+    if isinstance(stmt, _SCOPE_BOUNDARY_TYPES):
+        shrunk.add(stmt.name)
+        return frozenset(shrunk)
+
+    shrunk.update(_stmt_rebound_or_deleted_names(stmt))
+    if isinstance(stmt, ast.Try):
+        for handler in stmt.handlers:
+            if handler.type is not None:
+                shrunk.update(_mutated_call_roots_in_expr(handler.type, _DICT_SHRINK_METHODS))
+                shrunk.update(_named_expr_targets_in_expr(handler.type))
+    return frozenset(shrunk)
+
+
+def _dict_shrunk_or_rebound_in_stmts(stmts: Sequence[ast.stmt]) -> frozenset[str]:
+    """Return all dict variable names rebound or key-shrunk anywhere in ``stmts``."""
+    shrunk: set[str] = set()
+    stack: list[ast.stmt] = list(stmts)
+    while stack:
+        stmt = stack.pop()
+        shrunk.update(_stmt_direct_dict_shrink_names(stmt))
+        if isinstance(stmt, _SCOPE_BOUNDARY_TYPES):
+            continue
+        for block in _child_stmt_blocks(stmt):
+            stack.extend(block)
+    return frozenset(shrunk)
 
 
 def _func_local_bound_names(fnode: _FuncNode) -> frozenset[str]:
@@ -1138,11 +1207,13 @@ def _eval_static_collection_call(expr: ast.Call) -> _StaticInit | None:
     if isinstance(expr.func, ast.Name):
         func_name = expr.func.id
         if func_name in {"set", "list", "tuple"} and not expr.args:
-            result = _CollectionInit(kind=func_name, items=frozenset(), exact_len=0)
+            result = _CollectionInit(
+                kind=func_name, items=frozenset(), min_len=0, max_len=0, exact_len=0
+            )
         elif (func_name in {"dict", "Counter"} and not expr.args) or (
             func_name == "defaultdict" and len(expr.args) <= 1
         ):
-            result = _DictInit(keys=frozenset(), exact_len=0)
+            result = _DictInit(keys=frozenset(), min_len=0, max_len=0, exact_len=0)
     elif (
         isinstance(expr.func, ast.Attribute)
         and isinstance(expr.func.value, ast.Name)
@@ -1152,7 +1223,7 @@ def _eval_static_collection_call(expr: ast.Call) -> _StaticInit | None:
             or (expr.func.attr == "defaultdict" and len(expr.args) <= 1)
         )
     ):
-        result = _DictInit(keys=frozenset(), exact_len=0)
+        result = _DictInit(keys=frozenset(), min_len=0, max_len=0, exact_len=0)
     return result
 
 
@@ -1168,21 +1239,34 @@ def _eval_static_collection(expr: ast.List | ast.Set | ast.Tuple) -> _Collection
         kind = "tuple"
     items: set[tuple[str, _ConstScalar]] = set()
     item_counts: dict[tuple[str, _ConstScalar], int] = {}
-    has_dynamic = False
+    num_dynamic = 0
     for elt in expr.elts:
         ck = _constant_key(elt)
         if ck is None:
-            has_dynamic = True
+            num_dynamic += 1
             continue
         items.add(ck)
         if kind == "set":
             item_counts[ck] = 1
         else:
             item_counts[ck] = item_counts.get(ck, 0) + 1
-    exact_len = len(items) if kind == "set" and not has_dynamic else len(expr.elts)
+    has_dynamic = num_dynamic > 0
+    if kind == "set":
+        if has_dynamic:
+            min_len = max(len(items), 1)
+            max_len = len(items) + num_dynamic
+            exact_len: int | None = None
+        else:
+            min_len = max_len = len(items)
+            exact_len = len(items)
+    else:
+        min_len = max_len = len(expr.elts)
+        exact_len = len(expr.elts)
     return _CollectionInit(
         kind=kind,
         items=frozenset(items),
+        min_len=min_len,
+        max_len=max_len,
         exact_len=exact_len,
         item_counts=item_counts,
         has_dynamic_items=has_dynamic,
@@ -1190,16 +1274,17 @@ def _eval_static_collection(expr: ast.List | ast.Set | ast.Tuple) -> _Collection
 
 
 def _eval_static_dict(expr: ast.Dict) -> _DictInit | None:
-    """Evaluate a literal dict into a ``_DictInit`` when all keys are concrete."""
+    """Evaluate a literal dict into a ``_DictInit`` when no ``**`` unpacking is present."""
     keys: set[tuple[str, _ConstScalar]] = set()
     key_inits: dict[tuple[str, _ConstScalar], _StaticInit] = {}
-    has_dynamic_keys = False
+    num_dynamic = 0
     for key_expr, val_expr in zip(expr.keys, expr.values):
         if key_expr is None:
             return None
         ck = _constant_key(key_expr)
         if ck is None:
-            has_dynamic_keys = True
+            num_dynamic += 1
+            key_inits.clear()
             continue
         keys.add(ck)
         val_init = _eval_static_init(val_expr)
@@ -1207,9 +1292,18 @@ def _eval_static_dict(expr: ast.Dict) -> _DictInit | None:
             key_inits[ck] = val_init
         else:
             key_inits.pop(ck, None)
-    exact_len = len(keys) if not has_dynamic_keys else len(expr.keys)
+    has_dynamic_keys = num_dynamic > 0
+    if has_dynamic_keys:
+        min_len = max(len(keys), 1)
+        max_len = len(keys) + num_dynamic
+        exact_len: int | None = None
+    else:
+        min_len = max_len = len(keys)
+        exact_len = len(keys)
     return _DictInit(
         keys=frozenset(keys),
+        min_len=min_len,
+        max_len=max_len,
         exact_len=exact_len,
         key_inits=key_inits,
         has_dynamic_keys=has_dynamic_keys,
@@ -1241,7 +1335,7 @@ def _static_init_is_nonzero(init: _StaticInit) -> bool:
     if isinstance(init, _BoolInit):
         return init.value
     if isinstance(init, (_CollectionInit, _DictInit)):
-        return init.exact_len > 0
+        return init.max_len > 0
     return False
 
 
@@ -1400,6 +1494,18 @@ def _unwrap_named_expr(expr: ast.expr) -> ast.expr:
     return cur
 
 
+def _name_alias_is_tainted(src_name: str, state: _ScopeState) -> bool:
+    """Return True if copying ``src_name`` inherits a possibly non-zero/non-empty baseline."""
+    if (
+        src_name in state.tainted_baseline
+        or src_name in state.proven_positive
+        or src_name in state.proven_nonempty
+    ):
+        return True
+    src_init = state.static_init.get(src_name)
+    return isinstance(src_init, (_CollectionInit, _DictInit)) and _static_init_is_nonzero(src_init)
+
+
 def _bind_target_value(
     target: ast.expr,
     value: ast.expr,
@@ -1420,7 +1526,11 @@ def _bind_target_value(
             state.static_init.get(val.id), (_IntInit, _BoolInit, _NoneInit)
         ):
             inits[target.id] = state.static_init[val.id]
-        elif target.id in _names_in_expr(val):
+        elif (
+            _static_truthiness(val) is True
+            or (isinstance(val, ast.Name) and _name_alias_is_tainted(val.id, state))
+            or target.id in _names_in_expr(val)
+        ):
             self_mutated.add(target.id)
         return
     if (
@@ -1987,11 +2097,11 @@ def _collect_witnesses(
 
 def _initial_floor_for_var(name: str, env: _PostLoopEnv) -> int | None:
     """Return known pre-loop numeric/length baseline for a variable, or None if unbounded."""
-    init = env.static_init.get(name)
+    init = env.pre_static_init.get(name)
     if isinstance(init, _IntInit):
         return init.value
     if isinstance(init, (_CollectionInit, _DictInit)):
-        return init.exact_len
+        return init.max_len
     if isinstance(init, (_BoolInit, _NoneInit)):
         return None
     if name in env.pre_proven_positive or name in env.pre_proven_nonempty:
@@ -2001,7 +2111,7 @@ def _initial_floor_for_var(name: str, env: _PostLoopEnv) -> int | None:
 
 def _initial_floor_for_subscript(token: _SubscriptWitness, env: _PostLoopEnv) -> int | None:
     """Return known pre-loop baseline for a subscript witness, or None if unbounded."""
-    init = env.static_init.get(token.name)
+    init = env.pre_static_init.get(token.name)
     if isinstance(init, _DictInit):
         ck = (token.key_type, token.key_value)
         if ck in init.keys:
@@ -2009,7 +2119,7 @@ def _initial_floor_for_subscript(token: _SubscriptWitness, env: _PostLoopEnv) ->
             if isinstance(val_init, _IntInit):
                 return val_init.value
             if isinstance(val_init, (_CollectionInit, _DictInit)):
-                return val_init.exact_len
+                return val_init.max_len
             return None
         return None if init.has_dynamic_keys else 0
     if init is None:
@@ -2019,7 +2129,7 @@ def _initial_floor_for_subscript(token: _SubscriptWitness, env: _PostLoopEnv) ->
 
 def _initial_floor_for_tag(token: _TagWitness, env: _PostLoopEnv) -> int | None:
     """Return known pre-loop occurrence count for a tag witness, or None if unbounded."""
-    init = env.static_init.get(token.name)
+    init = env.pre_static_init.get(token.name)
     if isinstance(init, _CollectionInit):
         if init.has_dynamic_items:
             return None
@@ -2044,7 +2154,7 @@ def _key_maybe_present_at_init(token: _SubscriptWitness, env: _PostLoopEnv) -> b
     """Return True if a constant key might already exist in ``token.name`` before the loop."""
     if token.name in env.tainted_baseline:
         return True
-    init = env.static_init.get(token.name)
+    init = env.pre_static_init.get(token.name)
     if isinstance(init, _DictInit):
         return init.has_dynamic_keys or (token.key_type, token.key_value) in init.keys
     if init is None:
@@ -2054,7 +2164,7 @@ def _key_maybe_present_at_init(token: _SubscriptWitness, env: _PostLoopEnv) -> b
 
 def _subscript_already_truthy_at_init(token: _SubscriptWitness, env: _PostLoopEnv) -> bool:
     """Return True if a subscript witness was statically truthy/unknown before the loop."""
-    init = env.static_init.get(token.name)
+    init = env.pre_static_init.get(token.name)
     if isinstance(init, _DictInit):
         ck = (token.key_type, token.key_value)
         if ck in init.keys:
@@ -2068,7 +2178,7 @@ def _token_already_truthy_at_init(token: _WitnessToken, env: _PostLoopEnv) -> bo
     """Return True if ``token`` was statically already truthy/present before the loop."""
     if token.name in env.tainted_baseline:
         return True
-    init = env.static_init.get(token.name)
+    init = env.pre_static_init.get(token.name)
     if isinstance(token, _VarWitness):
         return (
             token.name in env.pre_proven_positive
@@ -2084,12 +2194,20 @@ def _token_already_truthy_at_init(token: _WitnessToken, env: _PostLoopEnv) -> bo
 
 def _token_value_init(token: _WitnessToken, env: _PostLoopEnv) -> _StaticInit | None:
     """Return the pre-loop ``_StaticInit`` of ``token`` when directly known."""
-    init = env.static_init.get(token.name)
+    init = env.pre_static_init.get(token.name)
     if isinstance(token, _VarWitness):
         return init
     if isinstance(token, _SubscriptWitness) and isinstance(init, _DictInit):
         return init.key_inits.get((token.key_type, token.key_value))
     return None
+
+
+def _token_len_is_exact(token: _WitnessToken, env: _PostLoopEnv) -> bool:
+    """Return True if ``len(token)`` has an exact pre-loop baseline rather than a range."""
+    val_init = _token_value_init(token, env)
+    if isinstance(val_init, (_CollectionInit, _DictInit)):
+        return val_init.exact_len is not None
+    return True
 
 
 def _token_is_live(token: _WitnessToken, env: _PostLoopEnv) -> bool:
@@ -2226,7 +2344,9 @@ def _comparison_proves_positive(
     if isinstance(token, _VarWitness) and token.name in _names_in_expr(bound):
         return False
     if is_len_metric:
-        return _numeric_compare_proves_positive(floor, op, bound, env, allow_neq=True)
+        return _numeric_compare_proves_positive(
+            floor, op, bound, env, allow_neq=_token_len_is_exact(token, env)
+        )
     val_init = _token_value_init(token, env)
     if isinstance(val_init, (_CollectionInit, _DictInit)):
         return isinstance(op, ast.NotEq) and _empty_container_neq_proves_positive(
@@ -2324,9 +2444,9 @@ def _record_set_superset_match(
     if not _token_is_live(var_tok, env) or floor is None:
         return
     if lit_init.kind == "set":
-        min_len = lit_init.exact_len
+        min_len = lit_init.min_len
     else:
-        min_len = max(len(lit_init.items), 1 if lit_init.exact_len > 0 else 0)
+        min_len = max(len(lit_init.items), 1 if lit_init.min_len > 0 else 0)
     if (strict and min_len >= floor) or (not strict and min_len > floor):
         out.add(var_tok)
 
@@ -2361,11 +2481,11 @@ def _record_eq_container_match(
 ) -> None:
     """Record witnesses proven by ``name == <non-empty literal container>``."""
     lit_init = _eval_static_init(literal_expr)
-    if not isinstance(lit_init, (_CollectionInit, _DictInit)) or lit_init.exact_len <= 0:
+    if not isinstance(lit_init, (_CollectionInit, _DictInit)) or lit_init.min_len <= 0:
         return
     var_tok = _VarWitness(name)
     floor = _initial_floor_for_token(var_tok, env)
-    if _token_is_live(var_tok, env) and floor is not None and lit_init.exact_len > floor:
+    if _token_is_live(var_tok, env) and floor is not None and lit_init.min_len > floor:
         out.add(var_tok)
     if isinstance(lit_init, _CollectionInit):
         for (kt, kv), count in lit_init.item_counts.items():
@@ -2459,8 +2579,8 @@ def _check_all_values_positive_call(
         return
     if dict_name in env.tainted_baseline:
         return
-    init = env.static_init.get(dict_name)
-    if isinstance(init, _DictInit) and init.exact_len > 0:
+    init = env.pre_static_init.get(dict_name)
+    if dict_name not in env.shrunk_dicts and isinstance(init, _DictInit) and init.min_len > 0:
         for kt, kv in init.keys:
             sub_tok = _SubscriptWitness(name=dict_name, key_type=kt, key_value=kv)
             val_init = init.key_inits.get((kt, kv))
@@ -2531,18 +2651,10 @@ def _collect_positive_witnesses_in_expr(
                 t.name for t in found if isinstance(t, _VarWitness)
             )
             if extra_pos or newly_nonempty:
-                cur_env = _PostLoopEnv(
-                    live_vars=cur_env.live_vars,
-                    live_subscripts=cur_env.live_subscripts,
-                    live_tags=cur_env.live_tags,
-                    var_aliases=cur_env.var_aliases,
-                    len_aliases=cur_env.len_aliases,
-                    static_init=cur_env.static_init,
+                cur_env = replace(
+                    cur_env,
                     proven_nonempty=cur_env.proven_nonempty | newly_nonempty,
                     proven_positive=cur_env.proven_positive | extra_pos,
-                    pre_proven_nonempty=cur_env.pre_proven_nonempty,
-                    pre_proven_positive=cur_env.pre_proven_positive,
-                    tainted_baseline=cur_env.tainted_baseline,
                 )
         return out
 
@@ -2574,7 +2686,8 @@ def _invalidate_post_loop_env(
         if propagate_aliases
         else names
     )
-    return _PostLoopEnv(
+    return replace(
+        env,
         live_vars=env.live_vars - effective,
         live_subscripts=frozenset(s for s in env.live_subscripts if s.name not in effective),
         live_tags=frozenset(t for t in env.live_tags if t.name not in effective),
@@ -2591,15 +2704,13 @@ def _invalidate_post_loop_env(
         static_init={k: v for k, v in env.static_init.items() if k not in effective},
         proven_nonempty=env.proven_nonempty - effective,
         proven_positive=env.proven_positive - effective,
-        pre_proven_nonempty=env.pre_proven_nonempty,
-        pre_proven_positive=env.pre_proven_positive,
-        tainted_baseline=env.tainted_baseline,
     )
 
 
 def _merge_post_loop_envs(env1: _PostLoopEnv, env2: _PostLoopEnv) -> _PostLoopEnv:
     """Intersect two post-loop branch environments so mutations on either path invalidate."""
-    return _PostLoopEnv(
+    return replace(
+        env1,
         live_vars=env1.live_vars & env2.live_vars,
         live_subscripts=env1.live_subscripts & env2.live_subscripts,
         live_tags=env1.live_tags & env2.live_tags,
@@ -2608,9 +2719,6 @@ def _merge_post_loop_envs(env1: _PostLoopEnv, env2: _PostLoopEnv) -> _PostLoopEn
         static_init={k: v for k, v in env1.static_init.items() if env2.static_init.get(k) == v},
         proven_nonempty=env1.proven_nonempty & env2.proven_nonempty,
         proven_positive=env1.proven_positive & env2.proven_positive,
-        pre_proven_nonempty=env1.pre_proven_nonempty,
-        pre_proven_positive=env1.pre_proven_positive,
-        tainted_baseline=env1.tainted_baseline,
     )
 
 
@@ -2640,18 +2748,11 @@ def _update_post_loop_env_for_assign(
         lit_init = _eval_static_init(value)
         if lit_init is not None:
             new_init[only_name] = lit_init
-    return _PostLoopEnv(
-        live_vars=dropped.live_vars,
-        live_subscripts=dropped.live_subscripts,
-        live_tags=dropped.live_tags,
+    return replace(
+        dropped,
         var_aliases=new_var_aliases,
         len_aliases=new_len_aliases,
         static_init=new_init,
-        proven_nonempty=dropped.proven_nonempty,
-        proven_positive=dropped.proven_positive,
-        pre_proven_nonempty=dropped.pre_proven_nonempty,
-        pre_proven_positive=dropped.pre_proven_positive,
-        tainted_baseline=dropped.tainted_baseline,
     )
 
 
@@ -2667,18 +2768,10 @@ def _apply_post_loop_assert(
     extra_pos, extra_nonempty = _proven_vars_from_assert(stmt.test, cur.static_init)
     if not (extra_pos or extra_nonempty):
         return cur
-    return _PostLoopEnv(
-        live_vars=cur.live_vars,
-        live_subscripts=cur.live_subscripts,
-        live_tags=cur.live_tags,
-        var_aliases=cur.var_aliases,
-        len_aliases=cur.len_aliases,
-        static_init=cur.static_init,
+    return replace(
+        cur,
         proven_nonempty=cur.proven_nonempty | extra_nonempty,
         proven_positive=cur.proven_positive | extra_pos,
-        pre_proven_nonempty=cur.pre_proven_nonempty,
-        pre_proven_positive=cur.pre_proven_positive,
-        tainted_baseline=cur.tainted_baseline,
     )
 
 
@@ -2808,11 +2901,15 @@ def _has_positive_post_loop_witness(
     state: _ScopeState,
     candidates: set[_WitnessToken],
     *,
+    loop_node: _LoopNode,
     post_invalidated: frozenset[str] = _EMPTY_STRS,
 ) -> bool:
     """Return True if unconditional post-loop assertions verify any token in ``candidates``."""
     if not candidates:
         return False
+    loop_mutated = _all_mutated_names_in_stmts([loop_node])
+    bound_invalidated = post_invalidated | loop_mutated
+    shrunk_dicts = _dict_shrunk_or_rebound_in_stmts([loop_node])
     env = _PostLoopEnv(
         live_vars=frozenset(
             t.name
@@ -2829,15 +2926,91 @@ def _has_positive_post_loop_witness(
         ),
         var_aliases={},
         len_aliases={},
-        static_init={k: v for k, v in state.static_init.items() if k not in post_invalidated},
-        proven_nonempty=state.proven_nonempty - post_invalidated,
-        proven_positive=state.proven_positive - post_invalidated,
+        static_init={k: v for k, v in state.static_init.items() if k not in bound_invalidated},
+        proven_nonempty=state.proven_nonempty - bound_invalidated,
+        proven_positive=state.proven_positive - bound_invalidated,
+        pre_static_init=state.static_init,
         pre_proven_nonempty=state.proven_nonempty,
         pre_proven_positive=state.proven_positive,
         tainted_baseline=state.tainted_baseline,
+        shrunk_dicts=shrunk_dicts,
     )
     proven, _, _ = _scan_post_loop_must_assert(post_stmts, env)
     return bool(proven & candidates)
+
+
+def _proven_nonempty_from_call(call: ast.Call) -> str | None:
+    """Return variable name proven non-empty by ``bool``/``len``/``any``/``issuperset``."""
+    if len(call.args) != 1 or call.keywords:
+        return None
+    arg = call.args[0]
+    found: str | None = None
+    if isinstance(call.func, ast.Name):
+        if call.func.id in {"bool", "len"} and isinstance(arg, ast.Name):
+            found = arg.id
+        elif call.func.id == "any":
+            if isinstance(arg, ast.Name):
+                found = arg.id
+            elif (
+                isinstance(arg, ast.GeneratorExp)
+                and len(arg.generators) == 1
+                and isinstance(arg.generators[0].iter, ast.Name)
+            ):
+                found = arg.generators[0].iter.id
+    elif (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "issuperset"
+        and isinstance(call.func.value, ast.Name)
+    ):
+        arg_init = _eval_static_init(arg)
+        if isinstance(arg_init, _CollectionInit) and arg_init.min_len > 0:
+            found = call.func.value.id
+    return found
+
+
+def _container_kinds_compatible(
+    lhs_init: _StaticInit | None,
+    rhs_init: _CollectionInit | _DictInit,
+) -> bool:
+    """Return True if ``lhs_init`` does not contradict the container kind of ``rhs_init``."""
+    if lhs_init is None:
+        return True
+    if isinstance(rhs_init, _CollectionInit):
+        return isinstance(lhs_init, _CollectionInit) and lhs_init.kind == rhs_init.kind
+    return isinstance(lhs_init, _DictInit)
+
+
+def _record_proven_container_compare(
+    lhs: ast.expr,
+    op: ast.cmpop,
+    rhs: ast.expr,
+    static_init: Mapping[str, _StaticInit],
+    nonempty: set[str],
+) -> None:
+    """Record one side of a container/membership/identity comparison proving non-emptiness."""
+    if isinstance(op, ast.In) and isinstance(rhs, ast.Name):
+        nonempty.add(rhs.id)
+        return
+    if not isinstance(lhs, ast.Name):
+        return
+    if isinstance(op, ast.Is) and isinstance(rhs, ast.Constant) and rhs.value is True:
+        nonempty.add(lhs.id)
+        return
+    rhs_init = _eval_static_init(rhs)
+    if not isinstance(rhs_init, (_CollectionInit, _DictInit)):
+        return
+    is_set_rhs = isinstance(rhs_init, _CollectionInit) and rhs_init.kind == "set"
+    if (
+        (isinstance(op, ast.Eq) and rhs_init.min_len > 0)
+        or (
+            isinstance(op, ast.NotEq)
+            and rhs_init.exact_len == 0
+            and _container_kinds_compatible(static_init.get(lhs.id), rhs_init)
+        )
+        or (isinstance(op, ast.GtE) and is_set_rhs and rhs_init.min_len > 0)
+        or (isinstance(op, ast.Gt) and is_set_rhs)
+    ):
+        nonempty.add(lhs.id)
 
 
 def _proven_vars_from_assert(
@@ -2855,22 +3028,22 @@ def _proven_vars_from_assert(
         return frozenset(pos), frozenset(nonempty)
     if isinstance(expr, ast.Name):
         nonempty.add(expr.id)
-    elif (
-        isinstance(expr, ast.Call)
-        and isinstance(expr.func, ast.Name)
-        and expr.func.id in {"bool", "len"}
-        and len(expr.args) == 1
-        and isinstance(expr.args[0], ast.Name)
-    ):
-        nonempty.add(expr.args[0].id)
+    elif isinstance(expr, ast.Call):
+        found = _proven_nonempty_from_call(expr)
+        if found is not None:
+            nonempty.add(found)
     elif isinstance(expr, ast.Compare):
         operands = [expr.left, *expr.comparators]
         for idx, op in enumerate(expr.ops):
             lhs, rhs = operands[idx], operands[idx + 1]
             _record_proven_compare(lhs, op, rhs, static_init, out=(pos, nonempty))
+            _record_proven_container_compare(lhs, op, rhs, static_init, nonempty)
             flipped = _flip_cmp_op(op)
             if flipped is not None:
                 _record_proven_compare(rhs, flipped, lhs, static_init, out=(pos, nonempty))
+                _record_proven_container_compare(rhs, flipped, lhs, static_init, nonempty)
+            elif isinstance(op, ast.Is):
+                _record_proven_container_compare(rhs, op, lhs, static_init, nonempty)
     return frozenset(pos), frozenset(nonempty)
 
 
@@ -2984,6 +3157,7 @@ def _check_conditional_region(
         loop_ctx.post_stmts,
         loop_ctx.state,
         exclusive_candidates,
+        loop_node=loop_ctx.loop_node,
         post_invalidated=loop_ctx.post_invalidated,
     ):
         ctx.violations.append(
@@ -3048,8 +3222,9 @@ def _check_try_block(
         body_flow = inner_flow
     else:
         handler_bodies = [s for h in stmt.handlers for s in h.body]
-        handler_mutated = (
+        handler_or_else_mutated = (
             _all_mutated_names_in_stmts(handler_bodies)
+            | _all_mutated_names_in_stmts(stmt.orelse)
             | frozenset(h.name for h in stmt.handlers if h.name)
             | _union_strs(
                 _mutated_call_roots_in_expr(h.type) | _named_expr_targets_in_expr(h.type)
@@ -3059,14 +3234,14 @@ def _check_try_block(
         )
         after_try = (
             list(stmt.finalbody)
-            if _stmts_contain_loop_exit(handler_bodies)
+            if _stmts_contain_loop_exit(handler_bodies) or _stmts_contain_loop_exit(stmt.orelse)
             else [*stmt.finalbody, *flow.trailing_stmts]
         )
         body_flow = _BlockFlow(
             trailing_stmts=after_try,
             lexical_parent=flow.lexical_parent,
             unconditional_tail=False,
-            post_invalidated=flow.post_invalidated | handler_mutated,
+            post_invalidated=flow.post_invalidated | handler_or_else_mutated,
         )
 
     body_out = _check_block(stmt.body, state, body_flow, ctx)
@@ -3168,6 +3343,7 @@ def _check_loop_block(
             flow.trailing_stmts,
             state,
             candidates,
+            loop_node=stmt,
             post_invalidated=flow.post_invalidated,
         ):
             ctx.violations.append(
@@ -3196,15 +3372,11 @@ def _check_loop_block(
         _state_drop_bindings(state, target_names, keep_defined=True),
         target_subs,
     )
-    if flow.unconditional_tail:
-        body_trailing: list[ast.stmt] = (
-            list(flow.trailing_stmts)
-            if _stmts_contain_break_in_loop(stmt.body)
-            else [*stmt.orelse, *flow.trailing_stmts]
-        )
+    if flow.unconditional_tail and not _stmts_contain_break_in_loop(stmt.body):
+        body_trailing: list[ast.stmt] = [*stmt.orelse, *flow.trailing_stmts]
         body_post_invalidated = flow.post_invalidated
     else:
-        body_trailing = list(flow.trailing_stmts)
+        body_trailing = [] if _stmts_contain_loop_exit(stmt.orelse) else list(flow.trailing_stmts)
         body_post_invalidated = flow.post_invalidated | _all_mutated_names_in_stmts(stmt.orelse)
     body_flow = _BlockFlow(
         trailing_stmts=body_trailing,
