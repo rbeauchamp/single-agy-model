@@ -193,9 +193,10 @@ If the plugin is installed in the workspace at `<workspace>/.agents/plugins/sing
 | `scripts/default_config.json` | Single bundled initial seed (`{"model": "gemini-4-neon", "effort": "xhigh"}`) strictly validated on first-run bootstrap. |
 | `rules/AGENTS.md` | Always-on plugin rule (plain Markdown, no YAML frontmatter). |
 | `assets/logo.svg` | Square high-contrast plugin icon (`viewBox >= 128x128`). |
-| `pyproject.toml` & `Makefile` | Strict `ruff` (`ALL`), `mypy --strict`, `basedpyright` (`strict`), `pytest`, `shellcheck`, and `agy plugin validate --strict`. |
+| `pyproject.toml` & `Makefile` | Strict `ruff` (`ALL`), `mypy --strict`, `basedpyright` (`strict`), AST test-assertion guard, `pytest`, `shellcheck`, and `agy plugin validate --strict`. |
 | `requirements/` | Hash-pinned development dependencies (`dev-test.txt` and `dev-lint.txt` for Python 3.10+ `pytest`/linters/type checkers, plus frozen `py39/dev-test.lock` for Python 3.9 CI `pytest`) installed via `pip --require-hashes`. |
-| `tests/` | Unit/security tests (`test_model_guard.py`), `hooks.json` shell & hygiene contract tests (`test_hooks_contract.py`), and isolated live `agy -p` E2E tests (`test_e2e_agy.py`). |
+| `tools/check_test_assertions.py` | Zero-dependency Python 3.9+ stdlib static AST vacuous-assertion guard scanning `tests/*.py` during `make check` and CI (`0755`, excluded from release plugin archives). |
+| `tests/` | Unit/security tests (`test_model_guard.py`), `hooks.json` shell & hygiene contract tests (`test_hooks_contract.py`), AST assertion-guard tests (`test_check_test_assertions.py`), and isolated live `agy -p` E2E tests (`test_e2e_agy.py`). |
 | `.github/workflows/` | Matrix CI and `lint-workflows` (`ci.yml`), signed-tag GitHub Releases with SLSA provenance (`release.yml`), and issue triage (`auto-assign-issue.yml`). |
 
 ### Invariants to preserve when enhancing

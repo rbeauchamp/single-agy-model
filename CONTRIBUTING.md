@@ -44,7 +44,7 @@ rm -rf "$tmpdir"
 make clean
 ```
 
-`make check` runs `ruff check .`, `ruff format --check .`, `mypy` (`--strict`), `basedpyright` (`strict`), `pytest -m "not e2e" -v`, `/usr/bin/python3 -I` guard smoke checks, `shellcheck -s sh` across every `hooks.json` command, and `agy plugin validate --strict .`. For changes affecting runtime hook behavior or Antigravity integration, also run `PATH="$tmpdir/venv/bin:$PATH" make test-e2e` (isolated `AGY_E2E=1` live `agy -p` suite) before removing `"$tmpdir"`.
+`make check` runs `ruff check .`, `ruff format --check .`, `mypy` (`--strict`), `basedpyright` (`strict`), `python3 -I ./tools/check_test_assertions.py tests`, `pytest -m "not e2e" -v`, `/usr/bin/python3 -I` guard and AST-checker smoke checks, `shellcheck -s sh` across every `hooks.json` command, and `agy plugin validate --strict .`. For changes affecting runtime hook behavior or Antigravity integration, also run `PATH="$tmpdir/venv/bin:$PATH" make test-e2e` (isolated `AGY_E2E=1` live `agy -p` suite) before removing `"$tmpdir"`.
 
 ## Pull Requests, Reviews & Releases
 

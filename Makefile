@@ -14,6 +14,7 @@ check:
 	$(RUFF) format --check .
 	$(MYPY)
 	$(BASEDPYRIGHT)
+	$(PYTHON) -I ./tools/check_test_assertions.py tests
 	$(PYTEST) -m "not e2e" -v
 	@if [ -x "$(PYTHON39)" ]; then \
 		set -eu; \
@@ -32,6 +33,7 @@ check:
 		ln -s "$$tmpdir/does-not-exist.json" "$$tmpdir/broken/single-agy-model/config.json"; \
 		printf '{"modelName":"gemini-4-neon-xhigh"}' | XDG_CONFIG_HOME="$$tmpdir/broken" "$(PYTHON39)" -I ./scripts/model_guard.py pre-invocation | grep -q '"terminationBehavior":"terminate"'; \
 		test -L "$$tmpdir/broken/single-agy-model/config.json"; \
+		"$(PYTHON39)" -I ./tools/check_test_assertions.py tests; \
 	fi
 	@if command -v $(SHELLCHECK) >/dev/null 2>&1; then \
 		set -eu; \
@@ -50,4 +52,4 @@ test-e2e:
 	AGY_E2E=1 $(PYTEST) -m e2e -v
 
 clean:
-	rm -rf .mypy_cache .pytest_cache .ruff_cache __pycache__ scripts/__pycache__ tests/__pycache__
+	rm -rf .mypy_cache .pytest_cache .ruff_cache __pycache__ scripts/__pycache__ tools/__pycache__ tests/__pycache__
