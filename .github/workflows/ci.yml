@@ -79,6 +79,7 @@ jobs:
             mypy
             basedpyright
           fi
+          python -I ./tools/check_test_assertions.py tests
           pytest -m "not e2e" -v
           python -c '
           import json, subprocess
