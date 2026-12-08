@@ -51,6 +51,19 @@ _CATCHES_ASSERTION_NAMES: Final[frozenset[str]] = frozenset(
 _WITNESS_MUTATION_METHODS: Final[frozenset[str]] = frozenset(
     {"add", "update", "append", "extend", "setdefault"}
 )
+_BROAD_MUTATION_METHODS: Final[frozenset[str]] = frozenset(
+    {
+        "add",
+        "append",
+        "appendleft",
+        "extend",
+        "extendleft",
+        "insert",
+        "setdefault",
+        "symmetric_difference_update",
+        "update",
+    }
+)
 _CONTAINER_MUTATION_METHODS: Final[frozenset[str]] = frozenset(
     {
         "add",
@@ -264,6 +277,7 @@ class _BlockFlow:
     lexical_parent: _ScopeState | None = None
     unconditional_tail: bool = True
     post_invalidated: frozenset[str] = _EMPTY_STRS
+    in_loop: bool = False
 
 
 @dataclass
@@ -1886,6 +1900,9 @@ def _eligible_loop_vars(loop_node: _LoopNode, state: _ScopeState) -> frozenset[s
     clobbered: set[str] = set()
     if isinstance(loop_node, (ast.For, ast.AsyncFor)):
         clobbered.update(_target_plain_names(loop_node.target))
+        clobbered.update(_target_subscript_roots(loop_node.target))
+    else:
+        clobbered.update(_named_expr_targets_in_expr(loop_node.test))
     for stmt in loop_node.body:
         if isinstance(stmt, ast.Assign):
             rhs_names = _names_in_expr(stmt.value)
@@ -1919,6 +1936,15 @@ def _tags_from_literal_container(expr: ast.expr) -> list[tuple[str, _ConstScalar
     return [ck for elt in expr.elts if (ck := _constant_key(elt)) is not None]
 
 
+def _record_dict_key_witnesses(root: str, expr: ast.expr, out: set[_WitnessToken]) -> None:
+    """Record constant-key subscript witnesses from a literal ``ast.Dict`` expression."""
+    if not isinstance(expr, ast.Dict):
+        return
+    for key_expr in expr.keys:
+        if key_expr is not None and (ck := _constant_key(key_expr)) is not None:
+            out.add(_SubscriptWitness(name=root, key_type=ck[0], key_value=ck[1]))
+
+
 def _record_method_arg_witnesses(
     root: str,
     method: str,
@@ -1933,10 +1959,7 @@ def _record_method_arg_witnesses(
     elif method in {"update", "extend"}:
         for key_type, key_val in _tags_from_literal_container(arg0):
             out.add(_TagWitness(name=root, key_type=key_type, key_value=key_val))
-        if isinstance(arg0, ast.Dict):
-            for key_expr in arg0.keys:
-                if key_expr is not None and (ck := _constant_key(key_expr)) is not None:
-                    out.add(_SubscriptWitness(name=root, key_type=ck[0], key_value=ck[1]))
+        _record_dict_key_witnesses(root, arg0, out)
     elif method == "setdefault":
         ck = _constant_key(arg0)
         if ck is not None:
@@ -2013,9 +2036,11 @@ def _record_augassign_witnesses(
         return
     if isinstance(stmt.target, ast.Name) and stmt.target.id in eligible:
         out.add(_VarWitness(stmt.target.id))
-        if isinstance(stmt.op, ast.BitOr):
+        if isinstance(stmt.op, (ast.BitOr, ast.Add)):
             for kt, kv in _tags_from_literal_container(stmt.value):
                 out.add(_TagWitness(name=stmt.target.id, key_type=kt, key_value=kv))
+        if isinstance(stmt.op, ast.BitOr):
+            _record_dict_key_witnesses(stmt.target.id, stmt.value, out)
     elif isinstance(stmt.target, ast.Subscript):
         root, sub_tok = _subscript_witness_from_target(stmt.target, eligible)
         if root is not None:
@@ -2382,6 +2407,15 @@ def _is_set_expr(expr: ast.expr) -> bool:
     return isinstance(lit_init, _CollectionInit) and lit_init.kind == "set"
 
 
+def _is_nonempty_membership_lhs(expr: ast.expr) -> bool:
+    """Return True if ``expr`` is a constant that cannot match empty ``str`` or ``bytes``."""
+    if isinstance(expr, ast.Constant):
+        if isinstance(expr.value, (str, bytes)):
+            return len(expr.value) > 0
+        return True
+    return _eval_static_int_literal(expr) is not None
+
+
 def _check_in_membership_witness(
     lhs: ast.expr,
     rhs: ast.Name,
@@ -2398,7 +2432,14 @@ def _check_in_membership_witness(
         if _token_is_live(sub_tok, env) and not _key_maybe_present_at_init(sub_tok, env):
             out.add(sub_tok)
     var_tok = _VarWitness(rhs.id)
-    if _token_is_live(var_tok, env) and not _token_already_truthy_at_init(var_tok, env):
+    proves_nonempty = _is_nonempty_membership_lhs(lhs) or isinstance(
+        env.pre_static_init.get(rhs.id), (_CollectionInit, _DictInit)
+    )
+    if (
+        proves_nonempty
+        and _token_is_live(var_tok, env)
+        and not _token_already_truthy_at_init(var_tok, env)
+    ):
         out.add(var_tok)
 
 
@@ -2646,7 +2687,7 @@ def _collect_positive_witnesses_in_expr(
         for val in expr.values:
             found = _collect_positive_witnesses_in_expr(val, cur_env)
             out.update(found)
-            extra_pos, extra_nonempty = _proven_vars_from_assert(val, cur_env.static_init)
+            extra_pos, extra_nonempty, _ = _proven_vars_from_assert(val, cur_env.static_init)
             newly_nonempty = extra_nonempty | frozenset(
                 t.name for t in found if isinstance(t, _VarWitness)
             )
@@ -2765,7 +2806,7 @@ def _apply_post_loop_assert(
     mutated = _mutated_call_roots_in_expr(stmt) | _named_expr_targets_in_expr(stmt)
     cur = _invalidate_post_loop_env(cur, mutated)
     proven.update(_collect_positive_witnesses_in_expr(stmt.test, cur))
-    extra_pos, extra_nonempty = _proven_vars_from_assert(stmt.test, cur.static_init)
+    extra_pos, extra_nonempty, _ = _proven_vars_from_assert(stmt.test, cur.static_init)
     if not (extra_pos or extra_nonempty):
         return cur
     return replace(
@@ -2939,24 +2980,28 @@ def _has_positive_post_loop_witness(
     return bool(proven & candidates)
 
 
-def _proven_nonempty_from_call(call: ast.Call) -> str | None:
-    """Return variable name proven non-empty by ``bool``/``len``/``any``/``issuperset``."""
+def _record_proven_call(
+    call: ast.Call,
+    *,
+    out: tuple[set[str], set[str]],
+) -> None:
+    """Record non-empty or baseline-tainted variable names from one call assertion."""
     if len(call.args) != 1 or call.keywords:
-        return None
+        return
+    nonempty, tainted = out
     arg = call.args[0]
-    found: str | None = None
     if isinstance(call.func, ast.Name):
         if call.func.id in {"bool", "len"} and isinstance(arg, ast.Name):
-            found = arg.id
+            nonempty.add(arg.id)
         elif call.func.id == "any":
             if isinstance(arg, ast.Name):
-                found = arg.id
+                nonempty.add(arg.id)
             elif (
                 isinstance(arg, ast.GeneratorExp)
                 and len(arg.generators) == 1
                 and isinstance(arg.generators[0].iter, ast.Name)
             ):
-                found = arg.generators[0].iter.id
+                nonempty.add(arg.generators[0].iter.id)
     elif (
         isinstance(call.func, ast.Attribute)
         and call.func.attr == "issuperset"
@@ -2964,17 +3009,18 @@ def _proven_nonempty_from_call(call: ast.Call) -> str | None:
     ):
         arg_init = _eval_static_init(arg)
         if isinstance(arg_init, _CollectionInit) and arg_init.min_len > 0:
-            found = call.func.value.id
-    return found
+            nonempty.add(call.func.value.id)
+        elif not (isinstance(arg_init, _CollectionInit) and arg_init.exact_len == 0):
+            tainted.add(call.func.value.id)
 
 
 def _container_kinds_compatible(
     lhs_init: _StaticInit | None,
     rhs_init: _CollectionInit | _DictInit,
 ) -> bool:
-    """Return True if ``lhs_init`` does not contradict the container kind of ``rhs_init``."""
+    """Return True if ``lhs_init`` has a known container kind matching ``rhs_init``."""
     if lhs_init is None:
-        return True
+        return False
     if isinstance(rhs_init, _CollectionInit):
         return isinstance(lhs_init, _CollectionInit) and lhs_init.kind == rhs_init.kind
     return isinstance(lhs_init, _DictInit)
@@ -2985,16 +3031,20 @@ def _record_proven_container_compare(
     op: ast.cmpop,
     rhs: ast.expr,
     static_init: Mapping[str, _StaticInit],
-    nonempty: set[str],
+    *,
+    out: tuple[set[str], set[str]],
 ) -> None:
-    """Record one side of a container/membership/identity comparison proving non-emptiness."""
+    """Record container, membership, or identity comparison facts into ``(nonempty, tainted)``."""
+    nonempty, tainted = out
     if isinstance(op, ast.In) and isinstance(rhs, ast.Name):
-        nonempty.add(rhs.id)
+        tainted.add(rhs.id)
+        if _is_nonempty_membership_lhs(lhs):
+            nonempty.add(rhs.id)
         return
     if not isinstance(lhs, ast.Name):
         return
     if isinstance(op, ast.Is) and isinstance(rhs, ast.Constant) and rhs.value is True:
-        nonempty.add(lhs.id)
+        tainted.add(lhs.id)
         return
     rhs_init = _eval_static_init(rhs)
     if not isinstance(rhs_init, (_CollectionInit, _DictInit)):
@@ -3002,49 +3052,51 @@ def _record_proven_container_compare(
     is_set_rhs = isinstance(rhs_init, _CollectionInit) and rhs_init.kind == "set"
     if (
         (isinstance(op, ast.Eq) and rhs_init.min_len > 0)
-        or (
-            isinstance(op, ast.NotEq)
-            and rhs_init.exact_len == 0
-            and _container_kinds_compatible(static_init.get(lhs.id), rhs_init)
-        )
         or (isinstance(op, ast.GtE) and is_set_rhs and rhs_init.min_len > 0)
         or (isinstance(op, ast.Gt) and is_set_rhs)
     ):
         nonempty.add(lhs.id)
+    elif isinstance(op, ast.NotEq) and rhs_init.exact_len == 0:
+        if _container_kinds_compatible(static_init.get(lhs.id), rhs_init):
+            nonempty.add(lhs.id)
+        else:
+            tainted.add(lhs.id)
 
 
 def _proven_vars_from_assert(
     expr: ast.expr,
     static_init: Mapping[str, _StaticInit],
-) -> tuple[frozenset[str], frozenset[str]]:
-    """Extract variable names proven positive or non-empty by ``assert <expr>``."""
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Extract ``(proven_pos, proven_nonempty, baseline_tainted)`` from ``assert <expr>``."""
     pos: set[str] = set()
     nonempty: set[str] = set()
+    tainted: set[str] = set()
     if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
         for val in expr.values:
-            p, n = _proven_vars_from_assert(val, static_init)
+            p, n, t = _proven_vars_from_assert(val, static_init)
             pos.update(p)
             nonempty.update(n)
-        return frozenset(pos), frozenset(nonempty)
+            tainted.update(t)
+        return frozenset(pos), frozenset(nonempty), frozenset(tainted)
     if isinstance(expr, ast.Name):
         nonempty.add(expr.id)
     elif isinstance(expr, ast.Call):
-        found = _proven_nonempty_from_call(expr)
-        if found is not None:
-            nonempty.add(found)
+        _record_proven_call(expr, out=(nonempty, tainted))
     elif isinstance(expr, ast.Compare):
         operands = [expr.left, *expr.comparators]
         for idx, op in enumerate(expr.ops):
             lhs, rhs = operands[idx], operands[idx + 1]
-            _record_proven_compare(lhs, op, rhs, static_init, out=(pos, nonempty))
-            _record_proven_container_compare(lhs, op, rhs, static_init, nonempty)
+            _record_proven_compare(lhs, op, rhs, static_init, out=(pos, nonempty, tainted))
+            _record_proven_container_compare(lhs, op, rhs, static_init, out=(nonempty, tainted))
             flipped = _flip_cmp_op(op)
             if flipped is not None:
-                _record_proven_compare(rhs, flipped, lhs, static_init, out=(pos, nonempty))
-                _record_proven_container_compare(rhs, flipped, lhs, static_init, nonempty)
+                _record_proven_compare(rhs, flipped, lhs, static_init, out=(pos, nonempty, tainted))
+                _record_proven_container_compare(
+                    rhs, flipped, lhs, static_init, out=(nonempty, tainted)
+                )
             elif isinstance(op, ast.Is):
-                _record_proven_container_compare(rhs, op, lhs, static_init, nonempty)
-    return frozenset(pos), frozenset(nonempty)
+                _record_proven_container_compare(rhs, op, lhs, static_init, out=(nonempty, tainted))
+    return frozenset(pos), frozenset(nonempty), frozenset(tainted)
 
 
 def _record_proven_compare(
@@ -3053,28 +3105,43 @@ def _record_proven_compare(
     rhs: ast.expr,
     static_init: Mapping[str, _StaticInit],
     *,
-    out: tuple[set[str], set[str]],
+    out: tuple[set[str], set[str], set[str]],
 ) -> None:
-    """Record one side of a comparison proving a variable positive or non-empty."""
-    pos, nonempty = out
+    """Record one side of a comparison proving a variable positive, non-empty, or tainted."""
+    pos, nonempty, tainted = out
     num = _eval_static_int(rhs, static_init)
     if num is None:
         return
     is_strict_pos = (isinstance(op, ast.Gt) and num >= 0) or (
         isinstance(op, (ast.GtE, ast.Eq)) and num > 0
     )
+    is_strict_neg = (isinstance(op, ast.Lt) and num <= 0) or (
+        isinstance(op, (ast.LtE, ast.Eq)) and num < 0
+    )
     is_neq_zero = isinstance(op, ast.NotEq) and num == 0
-    if isinstance(lhs, ast.Name) and is_strict_pos:
-        pos.add(lhs.id)
+    if isinstance(lhs, ast.Name):
+        if is_strict_pos:
+            pos.add(lhs.id)
+        elif is_neq_zero or is_strict_neg:
+            tainted.add(lhs.id)
     elif (
         (is_strict_pos or is_neq_zero)
         and isinstance(lhs, ast.Call)
-        and isinstance(lhs.func, ast.Name)
-        and lhs.func.id == "len"
         and len(lhs.args) == 1
-        and isinstance(lhs.args[0], ast.Name)
+        and not lhs.keywords
     ):
-        nonempty.add(lhs.args[0].id)
+        if (
+            isinstance(lhs.func, ast.Name)
+            and lhs.func.id == "len"
+            and isinstance(lhs.args[0], ast.Name)
+        ):
+            nonempty.add(lhs.args[0].id)
+        elif (
+            isinstance(lhs.func, ast.Attribute)
+            and lhs.func.attr == "count"
+            and isinstance(lhs.func.value, ast.Name)
+        ):
+            tainted.add(lhs.func.value.id)
 
 
 # --- Rule (4): Unwitnessed Conditional Loop Assertions ---
@@ -3135,6 +3202,187 @@ def _stmt_can_conditionally_exit_loop(stmt: ast.stmt) -> bool:
     return False
 
 
+def _is_pure_const_container(expr: ast.expr) -> bool:
+    """Return True if ``expr`` is a set/list/tuple literal of purely constant scalar items."""
+    return isinstance(expr, (ast.Set, ast.List, ast.Tuple)) and all(
+        not isinstance(elt, ast.Starred) and _constant_key(elt) is not None for elt in expr.elts
+    )
+
+
+def _is_pure_const_dict(expr: ast.expr) -> bool:
+    """Return True if ``expr`` is a dict literal whose keys are all non-None scalar constants."""
+    return isinstance(expr, ast.Dict) and all(
+        key_expr is not None and _constant_key(key_expr) is not None for key_expr in expr.keys
+    )
+
+
+def _call_is_narrow_witness_mutation(call: ast.Call, method: str) -> bool:
+    """Return True if ``call`` writes only exact constant keys/tags extracted as witnesses."""
+    if (
+        not isinstance(call.func, ast.Attribute)
+        or not isinstance(call.func.value, ast.Name)
+        or call.keywords
+    ):
+        return False
+    narrow = False
+    if method in {"add", "append"}:
+        narrow = len(call.args) == 1 and _constant_key(call.args[0]) is not None
+    elif method == "setdefault":
+        narrow = (
+            bool(call.args)
+            and not isinstance(call.args[0], ast.Starred)
+            and _constant_key(call.args[0]) is not None
+        )
+    elif method == "extend":
+        narrow = len(call.args) == 1 and _is_pure_const_container(call.args[0])
+    elif method == "update":
+        narrow = len(call.args) == 1 and (
+            _is_pure_const_container(call.args[0]) or _is_pure_const_dict(call.args[0])
+        )
+    return narrow
+
+
+def _record_target_broad_mutation(
+    target: ast.expr,
+    eligible: frozenset[str],
+    roots: set[str],
+    extra_tokens: set[_WitnessToken],
+) -> None:
+    """Record whole-variable rebinds and dynamic/constant subscript writes from ``target``."""
+    if isinstance(target, ast.Name):
+        if target.id in eligible:
+            roots.add(target.id)
+        return
+    if isinstance(target, ast.Subscript):
+        root = _subscript_root_name(target)
+        if root not in eligible:
+            return
+        if isinstance(target.value, ast.Name) and (ck := _constant_key(target.slice)) is not None:
+            extra_tokens.add(_SubscriptWitness(name=root, key_type=ck[0], key_value=ck[1]))
+        else:
+            roots.add(root)
+        return
+    if isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _record_target_broad_mutation(elt, eligible, roots, extra_tokens)
+    elif isinstance(target, ast.Starred):
+        _record_target_broad_mutation(target.value, eligible, roots, extra_tokens)
+
+
+def _record_outside_expr_broad_roots(
+    expr: ast.AST,
+    eligible: frozenset[str],
+    roots: set[str],
+) -> None:
+    """Record walrus rebinds and dynamic/broad container calls inside one expression."""
+    roots.update(_named_expr_targets_in_expr(expr) & eligible)
+    for sub in _walk_expr_in_scope(expr):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr in _BROAD_MUTATION_METHODS
+        ):
+            root = _subscript_root_name(sub.func.value)
+            if root in eligible and not _call_is_narrow_witness_mutation(sub, sub.func.attr):
+                roots.add(root)
+
+
+def _record_outside_augassign_broad(
+    stmt: ast.AugAssign,
+    eligible: frozenset[str],
+    roots: set[str],
+    extra_tokens: set[_WitnessToken],
+) -> None:
+    """Record non-literal or dynamic augmented-assignment mutations outside a branch."""
+    if isinstance(stmt.target, ast.Name):
+        if stmt.target.id not in eligible:
+            return
+        is_narrow_bitor = isinstance(stmt.op, ast.BitOr) and (
+            _is_pure_const_container(stmt.value) or _is_pure_const_dict(stmt.value)
+        )
+        is_narrow_add = isinstance(stmt.op, ast.Add) and (
+            _eval_static_int_literal(stmt.value) is not None or _is_pure_const_container(stmt.value)
+        )
+        if not (is_narrow_bitor or is_narrow_add):
+            roots.add(stmt.target.id)
+    elif isinstance(stmt.target, ast.Subscript):
+        _record_target_broad_mutation(stmt.target, eligible, roots, extra_tokens)
+
+
+def _record_outside_stmt_targets(
+    stmt: ast.stmt,
+    eligible: frozenset[str],
+    roots: set[str],
+    extra_tokens: set[_WitnessToken],
+) -> None:
+    """Record target-based broad root mutations and constant subscript writes for one statement."""
+    if isinstance(stmt, ast.Assign):
+        for tgt in stmt.targets:
+            _record_target_broad_mutation(tgt, eligible, roots, extra_tokens)
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        _record_target_broad_mutation(stmt.target, eligible, roots, extra_tokens)
+    elif isinstance(stmt, ast.AugAssign):
+        _record_outside_augassign_broad(stmt, eligible, roots, extra_tokens)
+    elif isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Delete)):
+        roots.update(_bound_names_from_stmt(stmt) & eligible)
+    elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+        _record_target_broad_mutation(stmt.target, eligible, roots, extra_tokens)
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        for item in stmt.items:
+            if item.optional_vars is not None:
+                _record_target_broad_mutation(item.optional_vars, eligible, roots, extra_tokens)
+
+
+def _record_outside_broad_stmt(
+    stmt: ast.stmt,
+    eligible: frozenset[str],
+    roots: set[str],
+    extra_tokens: set[_WitnessToken],
+) -> None:
+    """Record broad root mutations and constant subscript writes for one statement."""
+    headers = _compound_header_exprs(stmt)
+    expr_nodes: Sequence[ast.AST] = [stmt] if headers is None else headers
+    for expr in expr_nodes:
+        _record_outside_expr_broad_roots(expr, eligible, roots)
+    if isinstance(stmt, ast.Try):
+        for handler in stmt.handlers:
+            if handler.type is not None:
+                _record_outside_expr_broad_roots(handler.type, eligible, roots)
+            if handler.name and handler.name in eligible:
+                roots.add(handler.name)
+    if isinstance(stmt, _SCOPE_BOUNDARY_TYPES):
+        if stmt.name in eligible:
+            roots.add(stmt.name)
+        return
+    _record_outside_stmt_targets(stmt, eligible, roots, extra_tokens)
+
+
+def _collect_outside_exclusions(
+    stmts: Sequence[ast.stmt],
+    eligible: frozenset[str],
+    *,
+    exclude_ids: frozenset[int],
+) -> tuple[frozenset[str], set[_WitnessToken]]:
+    """Collect roots broadly mutated and extra exact subscript writes outside ``exclude_ids``."""
+    roots: set[str] = set()
+    extra_tokens: set[_WitnessToken] = set()
+    if not eligible:
+        return _EMPTY_STRS, extra_tokens
+
+    def scan(block: Sequence[ast.stmt]) -> None:
+        for stmt in block:
+            if id(stmt) in exclude_ids:
+                continue
+            _record_outside_broad_stmt(stmt, eligible, roots, extra_tokens)
+            if isinstance(stmt, _SCOPE_BOUNDARY_TYPES):
+                continue
+            for child_block in _child_stmt_blocks(stmt):
+                scan(child_block)
+
+    scan(stmts)
+    return frozenset(roots), extra_tokens
+
+
 def _check_conditional_region(
     region_stmts: Sequence[ast.stmt],
     loop_ctx: _LoopCheckContext,
@@ -3152,7 +3400,16 @@ def _check_conditional_region(
         in_branch=True,
         exclude_ids=region_ids,
     )
-    exclusive_candidates = region_witnesses - outside_witnesses
+    outside_broad_roots, outside_extra_tokens = _collect_outside_exclusions(
+        loop_ctx.loop_node.body,
+        loop_ctx.eligible,
+        exclude_ids=region_ids,
+    )
+    exclusive_candidates = {
+        tok
+        for tok in (region_witnesses - outside_witnesses - outside_extra_tokens)
+        if tok.name not in outside_broad_roots
+    }
     if not _has_positive_post_loop_witness(
         loop_ctx.post_stmts,
         loop_ctx.state,
@@ -3205,6 +3462,51 @@ def _check_conditional_assertions_in_loop(
 # --- Unified Block-Level Analyzer ---
 
 
+def _handler_mutated_names(handler: ast.ExceptHandler) -> frozenset[str]:
+    """Return variable names bound or mutated by one ``except`` handler header and body."""
+    mutated = _all_mutated_names_in_stmts(handler.body)
+    if handler.name:
+        mutated |= frozenset({handler.name})
+    if handler.type is not None:
+        mutated |= _mutated_call_roots_in_expr(handler.type) | _named_expr_targets_in_expr(
+            handler.type
+        )
+    return mutated
+
+
+def _check_try_handlers(
+    stmt: ast.Try,
+    h_in: _ScopeState,
+    inner_flow: _BlockFlow,
+    ctx: _CheckContext,
+) -> list[_ScopeState]:
+    """Analyze each ``except`` handler of ``stmt`` with cross-branch loop invalidation."""
+    exits: list[_ScopeState] = []
+    handler_mutated = [_handler_mutated_names(h) for h in stmt.handlers]
+    orelse_mutated = _all_mutated_names_in_stmts(stmt.orelse) if inner_flow.in_loop else _EMPTY_STRS
+    for idx, handler in enumerate(stmt.handlers):
+        h_state = h_in
+        if handler.type is not None:
+            h_state = _check_random_calls_in_expr(
+                handler.type, h_state, ctx, lexical_parent=inner_flow.lexical_parent
+            )
+            h_state = _state_mutate_vars(h_state, _mutated_call_roots_in_expr(handler.type))
+        drop = frozenset({handler.name}) if handler.name else _EMPTY_STRS
+        h_body_in = _state_drop_bindings(h_state, drop, keep_defined=True)
+        if inner_flow.in_loop:
+            other_mutated = orelse_mutated | _union_strs(
+                m for j, m in enumerate(handler_mutated) if j != idx
+            )
+            h_flow = replace(
+                inner_flow, post_invalidated=inner_flow.post_invalidated | other_mutated
+            )
+            h_body_in = _state_mutate_vars(h_body_in, other_mutated)
+        else:
+            h_flow = inner_flow
+        exits.append(_check_block(handler.body, h_body_in, h_flow, ctx))
+    return exits
+
+
 def _check_try_block(
     stmt: ast.Try,
     state: _ScopeState,
@@ -3217,21 +3519,15 @@ def _check_try_block(
         lexical_parent=flow.lexical_parent,
         unconditional_tail=flow.unconditional_tail,
         post_invalidated=flow.post_invalidated,
+        in_loop=flow.in_loop,
     )
+    all_handlers_mutated = _union_strs(_handler_mutated_names(h) for h in stmt.handlers)
     if not stmt.handlers:
         body_flow = inner_flow
+        body_in = state
     else:
         handler_bodies = [s for h in stmt.handlers for s in h.body]
-        handler_or_else_mutated = (
-            _all_mutated_names_in_stmts(handler_bodies)
-            | _all_mutated_names_in_stmts(stmt.orelse)
-            | frozenset(h.name for h in stmt.handlers if h.name)
-            | _union_strs(
-                _mutated_call_roots_in_expr(h.type) | _named_expr_targets_in_expr(h.type)
-                for h in stmt.handlers
-                if h.type is not None
-            )
-        )
+        handler_or_else_mutated = all_handlers_mutated | _all_mutated_names_in_stmts(stmt.orelse)
         after_try = (
             list(stmt.finalbody)
             if _stmts_contain_loop_exit(handler_bodies) or _stmts_contain_loop_exit(stmt.orelse)
@@ -3242,31 +3538,26 @@ def _check_try_block(
             lexical_parent=flow.lexical_parent,
             unconditional_tail=False,
             post_invalidated=flow.post_invalidated | handler_or_else_mutated,
+            in_loop=flow.in_loop,
         )
+        body_in = _state_mutate_vars(state, handler_or_else_mutated) if flow.in_loop else state
 
-    body_out = _check_block(stmt.body, state, body_flow, ctx)
+    body_out = _check_block(stmt.body, body_in, body_flow, ctx)
     h_in = _merge_states(state, body_out)
     exits: list[_ScopeState] = []
     if stmt.orelse:
-        exits.append(_check_block(stmt.orelse, body_out, inner_flow, ctx))
+        if flow.in_loop and stmt.handlers:
+            orelse_flow = replace(
+                inner_flow, post_invalidated=inner_flow.post_invalidated | all_handlers_mutated
+            )
+            orelse_in = _state_mutate_vars(body_out, all_handlers_mutated)
+        else:
+            orelse_flow = inner_flow
+            orelse_in = body_out
+        exits.append(_check_block(stmt.orelse, orelse_in, orelse_flow, ctx))
     else:
         exits.append(body_out)
-    for handler in stmt.handlers:
-        h_state = h_in
-        if handler.type is not None:
-            h_state = _check_random_calls_in_expr(
-                handler.type, h_state, ctx, lexical_parent=flow.lexical_parent
-            )
-            h_state = _state_mutate_vars(h_state, _mutated_call_roots_in_expr(handler.type))
-        drop = frozenset({handler.name}) if handler.name else _EMPTY_STRS
-        exits.append(
-            _check_block(
-                handler.body,
-                _state_drop_bindings(h_state, drop, keep_defined=True),
-                inner_flow,
-                ctx,
-            )
-        )
+    exits.extend(_check_try_handlers(stmt, h_in, inner_flow, ctx))
     if not stmt.handlers:
         exits.append(state)
     merged = _merge_states(*exits)
@@ -3320,6 +3611,22 @@ def _func_rng_param_names(fnode: _FuncNode, aliases: _RandomAliases) -> frozense
     )
 
 
+def _loop_after_flow(
+    stmt: _LoopNode,
+    flow: _BlockFlow,
+) -> tuple[list[ast.stmt], frozenset[str]]:
+    """Compute post-loop unconditional statements and invalidated names including ``orelse``."""
+    if flow.unconditional_tail and not _stmts_contain_break_in_loop(stmt.body):
+        after_trailing: list[ast.stmt] = [*stmt.orelse, *flow.trailing_stmts]
+        after_invalidated = flow.post_invalidated
+    else:
+        after_trailing = [] if _stmts_contain_loop_exit(stmt.orelse) else list(flow.trailing_stmts)
+        after_invalidated = flow.post_invalidated | _all_mutated_names_in_stmts(stmt.orelse)
+    if _stmts_contain_return_in_scope(stmt.body):
+        after_trailing = []
+    return after_trailing, after_invalidated
+
+
 def _check_loop_block(
     stmt: _LoopNode,
     state: _ScopeState,
@@ -3327,24 +3634,25 @@ def _check_loop_block(
     ctx: _CheckContext,
 ) -> _ScopeState:
     """Check Rules (4) and (5b) on ``stmt`` and recurse into loop body and ``orelse``."""
+    after_loop_trailing, after_loop_invalidated = _loop_after_flow(stmt, flow)
     eligible = _eligible_loop_vars(stmt, state)
     loop_ctx = _LoopCheckContext(
         loop_node=stmt,
         eligible=eligible,
         state=state,
-        post_stmts=flow.trailing_stmts,
-        post_invalidated=flow.post_invalidated,
+        post_stmts=after_loop_trailing,
+        post_invalidated=after_loop_invalidated,
     )
     _check_conditional_assertions_in_loop(loop_ctx, ctx)
 
     if _loop_uses_rng(stmt, state) and _stmts_contain_assert_in_scope(stmt.body):
         candidates = _collect_witnesses(stmt.body, eligible, in_branch=False)
         if not _has_positive_post_loop_witness(
-            flow.trailing_stmts,
+            after_loop_trailing,
             state,
             candidates,
             loop_node=stmt,
-            post_invalidated=flow.post_invalidated,
+            post_invalidated=after_loop_invalidated,
         ):
             ctx.violations.append(
                 Violation(
@@ -3363,26 +3671,21 @@ def _check_loop_block(
         if isinstance(stmt, (ast.For, ast.AsyncFor))
         else _EMPTY_STRS
     )
-    target_subs = (
-        _target_subscript_roots(stmt.target)
+    header_mutated = (
+        target_names | _target_subscript_roots(stmt.target)
         if isinstance(stmt, (ast.For, ast.AsyncFor))
-        else _EMPTY_STRS
+        else _named_expr_targets_in_expr(stmt.test) | _mutated_call_roots_in_expr(stmt.test)
     )
     body_in = _state_mutate_vars(
         _state_drop_bindings(state, target_names, keep_defined=True),
-        target_subs,
+        header_mutated,
     )
-    if flow.unconditional_tail and not _stmts_contain_break_in_loop(stmt.body):
-        body_trailing: list[ast.stmt] = [*stmt.orelse, *flow.trailing_stmts]
-        body_post_invalidated = flow.post_invalidated
-    else:
-        body_trailing = [] if _stmts_contain_loop_exit(stmt.orelse) else list(flow.trailing_stmts)
-        body_post_invalidated = flow.post_invalidated | _all_mutated_names_in_stmts(stmt.orelse)
     body_flow = _BlockFlow(
-        trailing_stmts=body_trailing,
+        trailing_stmts=after_loop_trailing,
         lexical_parent=flow.lexical_parent,
         unconditional_tail=flow.unconditional_tail,
-        post_invalidated=body_post_invalidated,
+        post_invalidated=after_loop_invalidated | header_mutated,
+        in_loop=True,
     )
     body_out = _check_block(stmt.body, body_in, body_flow, ctx)
     orelse_out = _check_block(stmt.orelse, _merge_states(state, body_out), flow, ctx)
@@ -3493,23 +3796,47 @@ def _check_simple_stmt(
         mutated = _target_plain_names(stmt.target) | _target_subscript_roots(stmt.target)
         result = _state_mutate_vars(state, mutated)
     elif isinstance(stmt, ast.Assert):
-        extra_pos, extra_nonempty = _proven_vars_from_assert(stmt.test, state.static_init)
+        extra_pos, extra_nonempty, extra_tainted = _proven_vars_from_assert(
+            stmt.test, state.static_init
+        )
+        new_tainted = (extra_pos | extra_nonempty | extra_tainted) - frozenset(state.static_init)
         result = (
-            _ScopeState(
-                defined=state.defined,
-                rng_vars=state.rng_vars,
-                live_defs=state.live_defs,
-                base_helpers=state.base_helpers,
-                random_aliases=state.random_aliases,
-                static_init=state.static_init,
+            replace(
+                state,
                 proven_nonempty=state.proven_nonempty | extra_nonempty,
                 proven_positive=state.proven_positive | extra_pos,
-                tainted_baseline=state.tainted_baseline,
+                tainted_baseline=state.tainted_baseline | new_tainted,
             )
-            if (extra_pos or extra_nonempty)
+            if (extra_pos or extra_nonempty or new_tainted)
             else state
         )
     return result
+
+
+def _check_if_block(
+    stmt: ast.If,
+    cur: _ScopeState,
+    child_flow: _BlockFlow,
+    ctx: _CheckContext,
+) -> _ScopeState:
+    """Analyze ``ast.If`` branches with cross-iteration invalidation inside enclosing loops."""
+    if child_flow.in_loop and stmt.orelse:
+        body_mutated = _all_mutated_names_in_stmts(stmt.body)
+        else_mutated = _all_mutated_names_in_stmts(stmt.orelse)
+        body_if_flow = replace(
+            child_flow,
+            post_invalidated=child_flow.post_invalidated | else_mutated,
+        )
+        else_if_flow = replace(
+            child_flow,
+            post_invalidated=child_flow.post_invalidated | body_mutated,
+        )
+        out_b = _check_block(stmt.body, _state_mutate_vars(cur, else_mutated), body_if_flow, ctx)
+        out_e = _check_block(stmt.orelse, _state_mutate_vars(cur, body_mutated), else_if_flow, ctx)
+    else:
+        out_b = _check_block(stmt.body, cur, child_flow, ctx)
+        out_e = _check_block(stmt.orelse, cur, child_flow, ctx)
+    return _merge_states(out_b, out_e)
 
 
 def _check_block(
@@ -3533,6 +3860,7 @@ def _check_block(
             lexical_parent=flow.lexical_parent,
             unconditional_tail=flow.unconditional_tail,
             post_invalidated=post_invalidated,
+            in_loop=flow.in_loop,
         )
         cur = _check_stmt_header_random_calls(stmt, cur, ctx, lexical_parent=flow.lexical_parent)
         cur = _invalidate_stmt_header_call_mutations(stmt, cur)
@@ -3563,9 +3891,7 @@ def _check_block(
             )
             cur = _check_block(stmt.body, with_state, child_flow, ctx)
         elif isinstance(stmt, ast.If):
-            out_b = _check_block(stmt.body, cur, child_flow, ctx)
-            out_e = _check_block(stmt.orelse, cur, child_flow, ctx)
-            cur = _merge_states(out_b, out_e)
+            cur = _check_if_block(stmt, cur, child_flow, ctx)
         elif isinstance(stmt, ast.Try):
             cur = _check_try_block(stmt, cur, child_flow, ctx)
     return cur

@@ -1402,6 +1402,399 @@ def test_rule3_allows_non_swallowing_try_blocks(source: str) -> None:
             ),
             [6],
         ),
+        (
+            (
+                "def test_pre_neq_unknown_kind_bound(xs: set[int]) -> None:\n"
+                "    assert xs != []\n"
+                "    checked = 0\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            checked += 1\n"
+                "            assert x < 10\n"
+                "    assert checked == len(xs)\n"
+            ),
+            [7],
+        ),
+        (
+            (
+                "def test_post_neq_unknown_kind_bound(xs: set[int]) -> None:\n"
+                "    checked = 0\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            checked += 1\n"
+                "            assert x < 10\n"
+                "    assert xs != []\n"
+                "    assert checked == len(xs)\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_post_neq_list_all_values(\n"
+                "    counts: dict[str, int], xs: list[int]\n"
+                ") -> None:\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            counts["pos"] = 1\n'
+                "            assert x < 10\n"
+                "    assert counts != [] and all(v > 0 for v in counts.values())\n"
+            ),
+            [7],
+        ),
+        (
+            (
+                "def test_pre_empty_str_in_bound(s: str) -> None:\n"
+                '    assert "" in s\n'
+                "    checked = 0\n"
+                "    for ch in s:\n"
+                "        if ch.isdigit():\n"
+                "            checked += 1\n"
+                '            assert ch != "9"\n'
+                "    assert checked == len(s)\n"
+            ),
+            [7],
+        ),
+        (
+            (
+                "def test_post_empty_str_in_bound(s: str) -> None:\n"
+                "    checked = 0\n"
+                "    for ch in s:\n"
+                "        if ch.isdigit():\n"
+                "            checked += 1\n"
+                '            assert ch != "9"\n'
+                '    assert "" in s\n'
+                "    assert checked == len(s)\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_post_dynamic_in_bound(s: str, sub: str) -> None:\n"
+                "    checked = 0\n"
+                "    for ch in s:\n"
+                "        if ch.isdigit():\n"
+                "            checked += 1\n"
+                '            assert ch != "9"\n'
+                "    assert sub in s\n"
+                "    assert checked == len(s)\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_pre_empty_bytes_in_bound(data: bytes) -> None:\n"
+                '    assert b"" in data\n'
+                "    checked = 0\n"
+                "    for b in data:\n"
+                "        if b > 0:\n"
+                "            checked += 1\n"
+                "            assert b < 255\n"
+                "    assert checked == len(data)\n"
+            ),
+            [7],
+        ),
+        (
+            (
+                "def test_post_empty_str_in_witness(xs: list[int]) -> None:\n"
+                '    seen = ""\n'
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            seen += "a"\n'
+                "            assert x < 10\n"
+                '    assert "" in seen\n'
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_pre_neq_zero_taints_gt(checked: int, xs: list[int]) -> None:\n"
+                "    assert checked != 0\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            checked += 1\n"
+                "            assert x < 10\n"
+                "    assert checked > 0\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_pre_neq_zero_taints_truthy(checked: int, xs: list[int]) -> None:\n"
+                "    assert checked != 0\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            checked += 1\n"
+                "            assert x < 10\n"
+                "    assert checked\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_pre_is_true_taints_baseline(saw: bool, xs: list[int]) -> None:\n"
+                "    assert saw is True\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            saw = True\n"
+                "            assert x < 10\n"
+                "    assert saw\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_pre_is_true_not_len_bound(flag: bool, xs: list[int]) -> None:\n"
+                "    assert flag is True\n"
+                "    checked = 0\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            checked += 1\n"
+                "            assert x < 10\n"
+                "    assert checked == len(flag)\n"
+            ),
+            [7],
+        ),
+        (
+            (
+                "def test_single_loop_orelse_clobber(xs: list[int]) -> None:\n"
+                "    checked = 0\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            checked += 1\n"
+                "            assert x < 10\n"
+                "    else:\n"
+                "        checked = 1\n"
+                "    assert checked > 0\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_single_loop_orelse_return(xs: list[int]) -> None:\n"
+                "    checked = 0\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                "            checked += 1\n"
+                "            assert x < 10\n"
+                "    else:\n"
+                "        return\n"
+                "    assert checked > 0\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_outer_loop_body_return(xss: list[list[int]]) -> None:\n"
+                "    checked = 0\n"
+                "    for xs in xss:\n"
+                "        if not xs:\n"
+                "            return\n"
+                "        for x in xs:\n"
+                "            if x > 0:\n"
+                "                checked += 1\n"
+                "                assert x < 10\n"
+                "    assert checked > 0\n"
+            ),
+            [9],
+        ),
+        (
+            (
+                "def test_outer_target_rebind_witness(xs: list[int]) -> None:\n"
+                "    for checked in [0, 5]:\n"
+                "        for x in xs:\n"
+                "            if x > 0:\n"
+                "                checked += 1\n"
+                "                assert x < 10\n"
+                "    assert checked > 0\n"
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_outer_if_else_cross_iter_witness(xss: list[list[int]]) -> None:\n"
+                "    checked = 0\n"
+                "    for xs in xss:\n"
+                "        if not xs:\n"
+                "            checked += 1\n"
+                "        else:\n"
+                "            for x in xs:\n"
+                "                if x > 0:\n"
+                "                    checked += 1\n"
+                "                    assert x < 10\n"
+                "    assert checked > 0\n"
+            ),
+            [10],
+        ),
+        (
+            (
+                "def test_outer_if_else_cross_iter_bound(xss: list[list[int]]) -> None:\n"
+                "    expected = 3\n"
+                "    checked = 0\n"
+                "    for xs in xss:\n"
+                "        if not xs:\n"
+                "            expected = 0\n"
+                "        else:\n"
+                "            for x in xs:\n"
+                "                if x > 0:\n"
+                "                    checked += 1\n"
+                "                    assert x < 10\n"
+                "    assert checked == expected\n"
+            ),
+            [11],
+        ),
+        (
+            (
+                "def test_outer_try_except_else_cross_iter(xss: list[list[int]]) -> None:\n"
+                "    checked = 0\n"
+                "    for xs in xss:\n"
+                "        try:\n"
+                "            risky(xs)\n"
+                "        except ValueError:\n"
+                "            checked += 1\n"
+                "        else:\n"
+                "            for x in xs:\n"
+                "                if x > 0:\n"
+                "                    checked += 1\n"
+                "                    assert x < 10\n"
+                "    assert checked > 0\n"
+            ),
+            [12],
+        ),
+        (
+            (
+                "def test_sibling_branch_dict_rebind(xs: list[int]) -> None:\n"
+                '    counts = {"pos": 0}\n'
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            counts["pos"] += 1\n'
+                "            assert x < 10\n"
+                "        else:\n"
+                '            counts = {"pos": 1}\n'
+                '    assert counts["pos"] > 0\n'
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_sibling_branch_set_rebind(xs: list[int]) -> None:\n"
+                "    seen: set[str] = set()\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            seen.add("pos")\n'
+                "            assert x < 10\n"
+                "        else:\n"
+                '            seen = {"pos"}\n'
+                '    assert "pos" in seen\n'
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_sibling_branch_dict_bitor_const_keys(xs: list[int]) -> None:\n"
+                '    counts = {"pos": 0, "neg": 0}\n'
+                "    for x in xs:\n"
+                "        if x == 0:\n"
+                '            counts |= {"pos": 1, "neg": 1}\n'
+                "        elif x > 0:\n"
+                '            counts["pos"] += 1\n'
+                "            assert x < 10\n"
+                "        else:\n"
+                '            counts["neg"] += 1\n'
+                "            assert x < 0\n"
+                "    assert all(v > 0 for v in counts.values())\n"
+            ),
+            [8, 11],
+        ),
+        (
+            (
+                "def test_sibling_branch_dict_bitor_dynamic(\n"
+                "    xs: list[int], other: dict[str, int]\n"
+                ") -> None:\n"
+                '    counts = {"pos": 0, "neg": 0}\n'
+                "    for x in xs:\n"
+                "        if x == 0:\n"
+                "            counts |= other\n"
+                "        elif x > 0:\n"
+                '            counts["pos"] += 1\n'
+                "            assert x < 10\n"
+                "        else:\n"
+                '            counts["neg"] += 1\n'
+                "            assert x < 0\n"
+                "    assert all(v > 0 for v in counts.values())\n"
+            ),
+            [10, 13],
+        ),
+        (
+            (
+                "def test_dynamic_subscript_write_outside_branch(\n"
+                "    xs: list[int], k: str\n"
+                ") -> None:\n"
+                '    counts = {"pos": 0}\n'
+                "    for x in xs:\n"
+                "        counts[k] = 1\n"
+                "        if x > 0:\n"
+                '            counts["pos"] += 1\n'
+                "            assert x < 10\n"
+                '    assert counts["pos"] > 0\n'
+            ),
+            [9],
+        ),
+        (
+            (
+                "def test_dynamic_update_outside_branch(\n"
+                "    xs: list[int], other: dict[str, int]\n"
+                ") -> None:\n"
+                '    counts = {"pos": 0}\n'
+                "    for x in xs:\n"
+                "        counts.update(other)\n"
+                "        if x > 0:\n"
+                '            counts["pos"] += 1\n'
+                "            assert x < 10\n"
+                '    assert counts["pos"] > 0\n'
+            ),
+            [9],
+        ),
+        (
+            (
+                "def test_dynamic_set_add_outside_branch(xs: list[int], tag: str) -> None:\n"
+                "    seen: set[str] = set()\n"
+                "    for x in xs:\n"
+                "        seen.add(tag)\n"
+                "        if x > 0:\n"
+                '            seen.add("pos")\n'
+                "            assert x < 10\n"
+                '    assert "pos" in seen\n'
+            ),
+            [7],
+        ),
+        (
+            (
+                "def test_list_iadd_const_tag_outside_branch(xs: list[int]) -> None:\n"
+                "    hits: list[str] = []\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            hits.append("pos")\n'
+                "            assert x < 10\n"
+                "        else:\n"
+                '            hits += ["pos"]\n'
+                '    assert "pos" in hits\n'
+            ),
+            [6],
+        ),
+        (
+            (
+                "def test_falsy_subscript_outside_for_membership(xs: list[int]) -> None:\n"
+                "    counts: dict[str, int] = {}\n"
+                "    for x in xs:\n"
+                "        if x > 0:\n"
+                '            counts["pos"] = 1\n'
+                "            assert x < 10\n"
+                "        else:\n"
+                '            counts["pos"] = 0\n'
+                '    assert "pos" in counts\n'
+            ),
+            [6],
+        ),
     ],
 )
 def test_rule4_rejects_unwitnessed_conditional_loop_assertions(
@@ -1621,6 +2014,61 @@ def test_rule4_rejects_unwitnessed_conditional_loop_assertions(
             "            seen.add(x)\n"
             "            assert x < 10\n"
             "    assert seen == {a, b}\n"
+        ),
+        (
+            "def test_pre_assert_nonempty_const_in_bound(xs: list[str]) -> None:\n"
+            '    assert "pos" in xs\n'
+            "    checked = 0\n"
+            "    for x in xs:\n"
+            "        if x:\n"
+            "            checked += 1\n"
+            "            assert len(x) < 10\n"
+            "    assert checked == len(xs)\n"
+        ),
+        (
+            "def test_pre_assert_static_init_dict_all_values(xs: list[int]) -> None:\n"
+            '    counts = {"pos": 0, "neg": 0}\n'
+            "    assert counts\n"
+            "    for x in xs:\n"
+            "        if x > 0:\n"
+            '            counts["pos"] += 1\n'
+            "            assert x < 10\n"
+            "        else:\n"
+            '            counts["neg"] += 1\n'
+            "            assert x <= 0\n"
+            "    assert all(v > 0 for v in counts.values())\n"
+        ),
+        (
+            "def test_loop_without_break_witness_in_orelse(xs: list[int]) -> None:\n"
+            "    checked = 0\n"
+            "    for x in xs:\n"
+            "        if x > 0:\n"
+            "            checked += 1\n"
+            "            assert x < 10\n"
+            "    else:\n"
+            "        assert checked > 0\n"
+        ),
+        (
+            "def test_nested_loop_shared_counter(xss: list[list[int]]) -> None:\n"
+            "    checked = 0\n"
+            "    for xs in xss:\n"
+            "        for x in xs:\n"
+            "            if x > 0:\n"
+            "                checked += 1\n"
+            "                assert x < 10\n"
+            "    assert checked > 0\n"
+        ),
+        (
+            "def test_disjoint_const_dict_bitor_witnesses(xs: list[int]) -> None:\n"
+            '    counts = {"pos": 0, "neg": 0}\n'
+            "    for x in xs:\n"
+            "        if x > 0:\n"
+            '            counts |= {"pos": 1}\n'
+            "            assert x < 10\n"
+            "        else:\n"
+            '            counts |= {"neg": 1}\n'
+            "            assert x <= 0\n"
+            "    assert all(v > 0 for v in counts.values())\n"
         ),
     ],
 )
@@ -1932,6 +2380,52 @@ def test_rule5a_rejects_unseeded_random_usage(source: str, expected_line: int) -
                 "    assert hits == expected\n"
             ),
             7,
+        ),
+        (
+            (
+                "import random\n\n"
+                "def test_prop_loop_orelse_clobber(n: int) -> None:\n"
+                "    rng = random.Random(42)\n"
+                "    hits = 0\n"
+                "    for _ in range(n):\n"
+                "        hits += 1\n"
+                "        assert rng.randint(1, 5) >= 1\n"
+                "    else:\n"
+                "        hits = 1\n"
+                "    assert hits > 0\n"
+            ),
+            6,
+        ),
+        (
+            (
+                "import random\n\n"
+                "def test_prop_loop_orelse_return(n: int) -> None:\n"
+                "    rng = random.Random(42)\n"
+                "    hits = 0\n"
+                "    for _ in range(n):\n"
+                "        hits += 1\n"
+                "        assert rng.randint(1, 5) >= 1\n"
+                "    else:\n"
+                "        return\n"
+                "    assert hits > 0\n"
+            ),
+            6,
+        ),
+        (
+            (
+                "import random\n\n"
+                "def test_prop_loop_body_return() -> None:\n"
+                "    rng = random.Random(42)\n"
+                "    hits = 0\n"
+                "    for _ in range(10):\n"
+                "        val = rng.randint(0, 5)\n"
+                "        assert val >= 0\n"
+                "        if val == 0:\n"
+                "            return\n"
+                "        hits += 1\n"
+                "    assert hits > 0\n"
+            ),
+            6,
         ),
     ],
 )
