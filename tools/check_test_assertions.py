@@ -993,15 +993,18 @@ def _check_lambda_random_calls(
     node: ast.Lambda,
     state: _ScopeState,
     ctx: _CheckContext,
+    *,
+    lexical_parent: _ScopeState | None = None,
 ) -> _ScopeState:
     """Check default values and body of a lambda without leaking lambda-local bindings."""
     cur = state
     for default in node.args.defaults:
-        cur = _check_random_calls_in_expr(default, cur, ctx)
+        cur = _check_random_calls_in_expr(default, cur, ctx, lexical_parent=lexical_parent)
     for kw_default in node.args.kw_defaults:
         if kw_default is not None:
-            cur = _check_random_calls_in_expr(kw_default, cur, ctx)
-    lam_state = _state_drop_bindings(cur, _args_param_names(node.args), keep_defined=True)
+            cur = _check_random_calls_in_expr(kw_default, cur, ctx, lexical_parent=lexical_parent)
+    lam_base = cur if lexical_parent is None else lexical_parent
+    lam_state = _state_drop_bindings(lam_base, _args_param_names(node.args), keep_defined=True)
     _check_random_calls_in_expr(node.body, lam_state, ctx)
     return cur
 
@@ -1010,13 +1013,15 @@ def _check_boolop_random_calls(
     node: ast.BoolOp,
     state: _ScopeState,
     ctx: _CheckContext,
+    *,
+    lexical_parent: _ScopeState | None = None,
 ) -> _ScopeState:
     """Check short-circuiting ``and``/``or`` operands and merge conditional ``:=`` bindings."""
     if not node.values:
         return state
-    cur = _check_random_calls_in_expr(node.values[0], state, ctx)
+    cur = _check_random_calls_in_expr(node.values[0], state, ctx, lexical_parent=lexical_parent)
     for val in node.values[1:]:
-        branch = _check_random_calls_in_expr(val, cur, ctx)
+        branch = _check_random_calls_in_expr(val, cur, ctx, lexical_parent=lexical_parent)
         cur = _merge_states(cur, branch)
     return cur
 
@@ -1025,23 +1030,29 @@ def _check_random_calls_in_expr(
     node: ast.AST,
     state: _ScopeState,
     ctx: _CheckContext,
+    *,
+    lexical_parent: _ScopeState | None = None,
 ) -> _ScopeState:
     """Check one expression or simple statement for unseeded ``random`` and ``:=`` bindings."""
     if isinstance(node, ast.Lambda):
-        return _check_lambda_random_calls(node, state, ctx)
+        return _check_lambda_random_calls(node, state, ctx, lexical_parent=lexical_parent)
     if isinstance(node, ast.NamedExpr):
-        cur = _check_random_calls_in_expr(node.value, state, ctx)
+        cur = _check_random_calls_in_expr(node.value, state, ctx, lexical_parent=lexical_parent)
         return _state_assign_targets(cur, [node.target], node.value)
     if isinstance(node, ast.BoolOp):
-        return _check_boolop_random_calls(node, state, ctx)
+        return _check_boolop_random_calls(node, state, ctx, lexical_parent=lexical_parent)
     if isinstance(node, ast.IfExp):
-        t_state = _check_random_calls_in_expr(node.test, state, ctx)
-        b_state = _check_random_calls_in_expr(node.body, t_state, ctx)
-        e_state = _check_random_calls_in_expr(node.orelse, t_state, ctx)
+        t_state = _check_random_calls_in_expr(node.test, state, ctx, lexical_parent=lexical_parent)
+        b_state = _check_random_calls_in_expr(
+            node.body, t_state, ctx, lexical_parent=lexical_parent
+        )
+        e_state = _check_random_calls_in_expr(
+            node.orelse, t_state, ctx, lexical_parent=lexical_parent
+        )
         return _merge_states(b_state, e_state)
     cur = state
     for child in ast.iter_child_nodes(node):
-        cur = _check_random_calls_in_expr(child, cur, ctx)
+        cur = _check_random_calls_in_expr(child, cur, ctx, lexical_parent=lexical_parent)
     if isinstance(node, ast.Call):
         _check_attr_random_call(node, cur, ctx)
         _check_name_random_call(node, cur, ctx)
@@ -1078,14 +1089,16 @@ def _check_stmt_header_random_calls(
     stmt: ast.stmt,
     state: _ScopeState,
     ctx: _CheckContext,
+    *,
+    lexical_parent: _ScopeState | None = None,
 ) -> _ScopeState:
     """Check header expressions (or simple statements) for unseeded ``random`` and ``:=``."""
     headers = _compound_header_exprs(stmt)
     if headers is None:
-        return _check_random_calls_in_expr(stmt, state, ctx)
+        return _check_random_calls_in_expr(stmt, state, ctx, lexical_parent=lexical_parent)
     cur = state
     for expr in headers:
-        cur = _check_random_calls_in_expr(expr, cur, ctx)
+        cur = _check_random_calls_in_expr(expr, cur, ctx, lexical_parent=lexical_parent)
     return cur
 
 
@@ -3066,7 +3079,9 @@ def _check_try_block(
     for handler in stmt.handlers:
         h_state = h_in
         if handler.type is not None:
-            h_state = _check_random_calls_in_expr(handler.type, h_state, ctx)
+            h_state = _check_random_calls_in_expr(
+                handler.type, h_state, ctx, lexical_parent=flow.lexical_parent
+            )
             h_state = _state_mutate_vars(h_state, _mutated_call_roots_in_expr(handler.type))
         drop = frozenset({handler.name}) if handler.name else _EMPTY_STRS
         exits.append(
@@ -3347,7 +3362,7 @@ def _check_block(
             unconditional_tail=flow.unconditional_tail,
             post_invalidated=post_invalidated,
         )
-        cur = _check_stmt_header_random_calls(stmt, cur, ctx)
+        cur = _check_stmt_header_random_calls(stmt, cur, ctx, lexical_parent=flow.lexical_parent)
         cur = _invalidate_stmt_header_call_mutations(stmt, cur)
 
         simple_next = _check_simple_stmt(stmt, cur, ctx)

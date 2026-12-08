@@ -1429,6 +1429,15 @@ def test_rule4_allows_witnessed_and_unconditional_loops(source: str) -> None:
             ),
             7,
         ),
+        (
+            (
+                "import random\n\n"
+                "class TestClassLambdaDoesNotMask:\n"
+                '    random = "label"\n'
+                "    fn = lambda self, label=random.upper(): random.randint(1, 5)\n"
+            ),
+            5,
+        ),
     ],
 )
 def test_rule5a_rejects_unseeded_random_usage(source: str, expected_line: int) -> None:
@@ -1711,6 +1720,21 @@ def test_cli_main_fails_closed_on_missing_empty_broken_symlink_bad_utf8_and_no_a
         == 1
     )
     assert f"{dir_only_py_subdir}:1: {checker.CODE_NO_FILES}:" in err_subdir.getvalue()
+
+    # Directory containing only a symlink to a directory named link.py -> exit 1
+    dir_symlink_dir = tmp_path / "dir_with_py_dir_symlink"
+    dir_symlink_dir.mkdir()
+    (dir_symlink_dir / "link.py").symlink_to(empty_dir)
+    err_symlink_dir = io.StringIO()
+    assert (
+        checker.main(
+            [str(dir_symlink_dir)],
+            stdout_stream=io.StringIO(),
+            stderr_stream=err_symlink_dir,
+        )
+        == 1
+    )
+    assert f"{dir_symlink_dir}:1: {checker.CODE_NO_FILES}:" in err_symlink_dir.getvalue()
 
     # Broken symlink inside scanned directory -> exit 1
     sym_dir = tmp_path / "sym"
