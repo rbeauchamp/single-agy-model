@@ -8,7 +8,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Before asking, please check [README.md](https://github.com/rbeauchamp/single-agy-model/blob/main/README.md) and [SUPPORT.md](https://github.com/rbeauchamp/single-agy-model/blob/main/SUPPORT.md).
+        Before asking, please check [README.md](https://github.com/rbeauchamp/single-agy-model/blob/main/README.md), [SPEC.md](https://github.com/rbeauchamp/single-agy-model/blob/main/SPEC.md), and [SUPPORT.md](https://github.com/rbeauchamp/single-agy-model/blob/main/SUPPORT.md).
 
         **Do not post unpatched security vulnerabilities here** — use [GitHub Private Vulnerability Reporting](https://github.com/rbeauchamp/single-agy-model/security/advisories/new) instead.
 
@@ -35,5 +35,5 @@ body:
       options:
         - label: I confirm this is NOT an unpatched security vulnerability.
           required: true
-        - label: I checked README.md, SUPPORT.md, and existing issues first.
+        - label: I checked README.md, SPEC.md, SUPPORT.md, and existing issues first.
           required: true

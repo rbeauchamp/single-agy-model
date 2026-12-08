@@ -27,6 +27,7 @@ DEFAULT_CONFIG_PATH = REPO_ROOT / "scripts" / "default_config.json"
 LOGO_SVG_PATH = REPO_ROOT / "assets" / "logo.svg"
 RULES_AGENTS_PATH = REPO_ROOT / "rules" / "AGENTS.md"
 README_PATH = REPO_ROOT / "README.md"
+SPEC_PATH = REPO_ROOT / "SPEC.md"
 RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 
 # Construct forbidden workstation home-path prefixes dynamically so this test file itself
@@ -170,21 +171,21 @@ def _extract_hook_commands() -> tuple[str, str, dict[str, str]]:
     return _parse_hook_commands(_load_json_dict(HOOKS_JSON_PATH))
 
 
-def _extract_readme_standalone_hook_commands() -> tuple[str, str, dict[str, str]]:
-    """Extract and validate the standalone .agents/hooks.json JSON block from README.md."""
-    readme_text = README_PATH.read_text(encoding="utf-8")
+def _extract_spec_standalone_hook_commands() -> tuple[str, str, dict[str, str]]:
+    """Extract and validate the standalone .agents/hooks.json JSON block from SPEC.md."""
+    spec_text = SPEC_PATH.read_text(encoding="utf-8")
     section_marker = "### Native `/swarm` Workers"
-    section_start = readme_text.find(section_marker)
-    assert section_start != -1, f"Missing {section_marker!r} section in README.md"
-    next_heading = re.search(r"(?m)^##\s+", readme_text[section_start + len(section_marker) :])
+    section_start = spec_text.find(section_marker)
+    assert section_start != -1, f"Missing {section_marker!r} section in SPEC.md"
+    next_heading = re.search(r"(?m)^##\s+", spec_text[section_start + len(section_marker) :])
     section_end = (
         section_start + len(section_marker) + next_heading.start()
         if next_heading is not None
-        else len(readme_text)
+        else len(spec_text)
     )
-    section_text = readme_text[section_start:section_end]
+    section_text = spec_text[section_start:section_end]
     match = re.search(r"```json\n(.*?)\n```", section_text, re.DOTALL)
-    assert match is not None, "Missing fenced JSON block under Native `/swarm` Workers in README.md"
+    assert match is not None, "Missing fenced JSON block under Native `/swarm` Workers in SPEC.md"
     parsed: object = json.loads(match.group(1))
     return _parse_hook_commands(_as_str_dict(parsed))
 
@@ -925,6 +926,7 @@ def test_no_hardcoded_local_paths_in_repo() -> None:
         HOOKS_JSON_PATH,
         GUARD_SCRIPT_PATH,
         README_PATH,
+        SPEC_PATH,
         REPO_ROOT / "CONTRIBUTING.md",
         REPO_ROOT / "SECURITY.md",
         REPO_ROOT / ".github" / "workflows" / "ci.yml",
@@ -973,14 +975,14 @@ def _assert_intended_deny(response: dict[str, object], expected_fragment: str) -
     assert expected_fragment in reason
 
 
-def _assert_readme_happy_path_enforcement(
+def _assert_spec_happy_path_enforcement(
     cmds: tuple[str, str, dict[str, str]],
     *,
     cwd: Path,
     env: dict[str, str],
     xdg_dir: Path,
 ) -> None:
-    """Verify all 4 standalone README commands execute the guard for allow, coerce, and deny."""
+    """Verify all 4 standalone SPEC commands execute the guard for allow, coerce, and deny."""
     session_cmd, pre_inv_cmd, pre_tool_cmds = cmds
     swarm_cmd = pre_tool_cmds["^swarm$"]
     subagent_cmd = pre_tool_cmds["^invoke_subagent$"]
@@ -1066,14 +1068,14 @@ def _assert_readme_happy_path_enforcement(
     assert "'gemini-4-neon-high' is not permitted" in sub_deny_reason
 
 
-def _assert_readme_bad_home_fail_closed(
+def _assert_spec_bad_home_fail_closed(
     cmds: tuple[str, str, dict[str, str]],
     *,
     cwd: Path,
     xdg_dir: Path,
     bad_home: str | None,
 ) -> None:
-    """Verify all 4 standalone README commands fail closed via shell guard on invalid HOME."""
+    """Verify all 4 standalone SPEC commands fail closed via shell guard on invalid HOME."""
     session_cmd, pre_inv_cmd, pre_tool_cmds = cmds
     swarm_cmd = pre_tool_cmds["^swarm$"]
     subagent_cmd = pre_tool_cmds["^invoke_subagent$"]
@@ -1118,9 +1120,9 @@ def _assert_readme_bad_home_fail_closed(
         assert FALLBACK_GUARD_ERROR in _extract_deny_reason(bad_tool_json)
 
 
-def test_readme_standalone_swarm_hooks_contract(tmp_path: Path) -> None:
-    """README standalone .agents/hooks.json snippet is valid JSON and enforces fail-closed."""
-    cmds = _extract_readme_standalone_hook_commands()
+def test_spec_standalone_swarm_hooks_contract(tmp_path: Path) -> None:
+    """SPEC standalone .agents/hooks.json snippet is valid JSON and enforces fail-closed."""
+    cmds = _extract_spec_standalone_hook_commands()
     session_cmd, pre_inv_cmd, pre_tool_cmds = cmds
     assert set(pre_tool_cmds.keys()) == {"^swarm$", "^invoke_subagent$"}
     swarm_cmd = pre_tool_cmds["^swarm$"]
@@ -1145,13 +1147,13 @@ def test_readme_standalone_swarm_hooks_contract(tmp_path: Path) -> None:
     xdg_dir = tmp_path / "xdg"
     env = {"PATH": "/usr/bin:/bin", "HOME": str(fake_home), "XDG_CONFIG_HOME": str(xdg_dir)}
 
-    _assert_readme_happy_path_enforcement(cmds, cwd=tmp_path, env=env, xdg_dir=xdg_dir)
+    _assert_spec_happy_path_enforcement(cmds, cwd=tmp_path, env=env, xdg_dir=xdg_dir)
 
     relative_home = tmp_path / "relative" / "home"
     relative_home.parent.mkdir()
     relative_home.symlink_to(fake_home)
     for bad_home in (None, "", "relative/home"):
-        _assert_readme_bad_home_fail_closed(
+        _assert_spec_bad_home_fail_closed(
             cmds,
             cwd=tmp_path,
             xdg_dir=xdg_dir,
@@ -1160,11 +1162,11 @@ def test_readme_standalone_swarm_hooks_contract(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(shutil.which("shellcheck") is None, reason="shellcheck not found on PATH")
-def test_readme_standalone_swarm_hooks_shellcheck() -> None:
-    """Every standalone .agents/hooks.json command in README.md passes shellcheck -s sh."""
+def test_spec_standalone_swarm_hooks_shellcheck() -> None:
+    """Every standalone .agents/hooks.json command in SPEC.md passes shellcheck -s sh."""
     shellcheck_bin = shutil.which("shellcheck")
     assert shellcheck_bin is not None
-    session_cmd, pre_inv_cmd, pre_tool_cmds = _extract_readme_standalone_hook_commands()
+    session_cmd, pre_inv_cmd, pre_tool_cmds = _extract_spec_standalone_hook_commands()
     cmds = [session_cmd, pre_inv_cmd, *pre_tool_cmds.values()]
     for cmd in cmds:
         res = subprocess.run(

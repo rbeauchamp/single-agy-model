@@ -4,7 +4,7 @@ This document defines how `single-agy-model` is maintained, how decisions are ma
 
 ## Project Mission & Core Invariants
 
-`single-agy-model` enforces a single locally configured Antigravity model and reasoning effort across sessions, subagents, and swarms, failing closed before inference on any mismatch or error. All changes must preserve the repository's core invariants documented in [README.md](README.md#invariants-to-preserve-when-enhancing) and [CONTRIBUTING.md](CONTRIBUTING.md): a zero-dependency Python 3.9+ standard-library runtime guard, a single bundled default seed in `scripts/default_config.json`, fail-closed POSIX `sh` wrappers in `hooks.json`, a portable `rules/AGENTS.md` without YAML frontmatter, no repository-root `AGENTS.md`, and strict filesystem, JSON, and path-hygiene boundaries.
+`single-agy-model` is an Antigravity plugin enforcing a fail-closed single-model policy; see [README.md](README.md) for the plain-English overview and [SPEC.md](SPEC.md) for the normative technical specification. All changes must preserve the runtime, security, and packaging invariants documented in [SPEC.md](SPEC.md#security--parser-invariants) and [CONTRIBUTING.md](CONTRIBUTING.md#core-plugin--security-invariants).
 
 ## Roles & Responsibilities
 
