@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DISTRIBUTABLE_FILES = ("plugin.json", "hooks.json", "README.md", "LICENSE")
+DISTRIBUTABLE_FILES = ("plugin.json", "hooks.json", "README.md", "SPEC.md", "LICENSE")
 DISTRIBUTABLE_DIRS = ("assets", "rules", "scripts")
 
 pytestmark = [
@@ -90,7 +90,11 @@ def _stage_plugin(workspace: Path) -> Path:
     for filename in DISTRIBUTABLE_FILES:
         shutil.copy2(REPO_ROOT / filename, target / filename)
     for dirname in DISTRIBUTABLE_DIRS:
-        shutil.copytree(REPO_ROOT / dirname, target / dirname)
+        shutil.copytree(
+            REPO_ROOT / dirname,
+            target / dirname,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
     return target
 
 
