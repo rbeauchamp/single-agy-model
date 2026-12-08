@@ -12,10 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Added repository governance and community stewardship documentation: `GOVERNANCE.md`, `SUPPORT.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.github/CODEOWNERS`, `.github/pull_request_template.md`, `.github/release.yml`, and structured YAML issue templates under `.github/ISSUE_TEMPLATE/` (`#5`, and community stewardship follow-up).
 - Added `.no-mistakes.yaml`, `.github/dependabot.yml` (`github-actions`), `.github/workflows/auto-assign-issue.yml`, `.github/workflows/release.yml` (verified signed-tag GitHub Release automation), and `workflow_call` support in `.github/workflows/ci.yml` (`#5`).
-- Added standalone workspace `.agents/hooks.json` workaround documentation in `README.md` and an isolated live `agy -p` E2E test (`test_e2e_swarm_worker_standalone_hooks_enforce_pre_tool_use`) verifying worker-side `PreToolUse` (`^swarm$`) enforcement (`#6`).
-- Added hash-pinned development requirements (`requirements/dev-test.txt` and `requirements/dev-lint.txt` for Python 3.10+ `pytest`, linters, and type checkers, plus frozen `requirements/py39/dev-test.lock` for Python 3.9 CI `pytest`) installed via `pip --require-hashes` across `.github/workflows/ci.yml`, `.no-mistakes.yaml`, `CONTRIBUTING.md`, and `README.md`.
+- Added standalone workspace `.agents/hooks.json` workaround documentation (now in `SPEC.md`) and an isolated live `agy -p` E2E test (`test_e2e_swarm_worker_standalone_hooks_enforce_pre_tool_use`) verifying worker-side `PreToolUse` (`^swarm$`) enforcement (`#6`, `#23`).
+- Added hash-pinned development requirements (`requirements/dev-test.txt` and `requirements/dev-lint.txt` for Python 3.10+ `pytest`, linters, and type checkers, plus frozen `requirements/py39/dev-test.lock` for Python 3.9 CI `pytest`) installed via `pip --require-hashes` across `.github/workflows/ci.yml`, `.no-mistakes.yaml`, and `CONTRIBUTING.md`.
 - Added the `lint-workflows` CI job in `.github/workflows/ci.yml` running SHA-256-verified `actionlint` (`1.7.12` with `shellcheck`) and SHA-256-verified `zizmor` (`1.33.1`).
-- Expanded contract tests in `tests/test_hooks_contract.py` to scan all tracked repository files dynamically for hardcoded local workstation paths and to validate and `shellcheck` `README.md`'s standalone `.agents/hooks.json` `/swarm` snippet.
+- Expanded contract tests in `tests/test_hooks_contract.py` to scan all tracked repository files dynamically for hardcoded local workstation paths and to validate and `shellcheck` `SPEC.md`'s standalone `.agents/hooks.json` `/swarm` snippet.
 
 ### Fixed
 
@@ -24,10 +24,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Streamlined `README.md` to an install-and-go landing page, moved deep hook protocol, security/parser invariants, configuration schema, management commands, strict consequences, Trusted Computing Base boundaries, and native `/swarm` worker setup into `SPEC.md`, deduplicated cross-doc references, and added a Documentation SSOT Ownership Map to `CONTRIBUTING.md` (`#23`).
+- Streamlined `README.md` to an install-and-go landing page, moved deep hook protocol, security/parser invariants, configuration schema, management commands, strict consequences, Trusted Computing Base boundaries, and native `/swarm` worker setup into `SPEC.md` (and repository layout into `CONTRIBUTING.md`), deduplicated cross-doc references, and added a Documentation SSOT Ownership Map to `CONTRIBUTING.md` (`#23`).
 - Removed the redundant `push` triggers (`main` branch and duplicate `v*` tags already run via `workflow_call` from `.github/workflows/release.yml`) from `.github/workflows/ci.yml`, keeping `pull_request`, `workflow_call`, and `workflow_dispatch` now that `main` enforces strict up-to-date required PR checks.
 - Updated `rules/AGENTS.md` and `SECURITY.md` to document Antigravity `1.5.20`'s omission of plugin bundles inside native `/swarm` worker conversations, require coordinators to instruct workers never to switch models, and point to the standalone `.agents/hooks.json` guard (`#6`).
-- Documented manual plugin updating (`agy plugin uninstall single-agy-model && agy plugin install https://github.com/rbeauchamp/single-agy-model`) as a copyable shell snippet in `README.md`, noting that GitHub URL and local plugin installs do not auto-update (`#2`, `#3`).
+- Documented manual plugin updating (`agy plugin uninstall single-agy-model && agy plugin install https://github.com/rbeauchamp/single-agy-model`) as a copyable shell snippet in `README.md` and `SPEC.md`, noting that GitHub URL and local plugin installs do not auto-update (`#2`, `#3`).
 - Expanded `.gitignore` to ignore `.env*`, build/packaging artifacts (`dist/`, `build/`, `*.egg-info/`), and test coverage/hypothesis caches.
 
 ### Security

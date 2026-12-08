@@ -83,6 +83,7 @@ To prevent prose duplication and drift across releases, each documentation file 
 | [SPEC.md](SPEC.md) | Normative hook protocol, security and parser invariants, configuration schema, secondary install/management commands, strict consequences, Trusted Computing Base boundaries, and native `/swarm` worker setup |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contributor and coding-agent guide, repository layout, packaging invariants, local verification, PR/release procedure, and this ownership map |
 | [GOVERNANCE.md](GOVERNANCE.md) | Maintainer authority, contribution roles, decision-making, branch protection, and release authority |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community standards, acceptable behavior, conduct reporting, and enforcement guidelines |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting, supported versions, security scope vs. out-of-scope boundaries, disclosure targets, and local release verification |
 | [SUPPORT.md](SUPPORT.md) | Troubleshooting entrypoints, issue-filing guidance, upstream Antigravity boundaries, and best-effort support expectations |
 | [rules/AGENTS.md](rules/AGENTS.md) | Compact always-loaded portable workspace agent policy (plain Markdown, zero YAML frontmatter, zero hardcoded defaults) |
