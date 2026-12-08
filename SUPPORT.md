@@ -4,13 +4,13 @@ Thank you for using `single-agy-model`. This guide explains where to look for an
 
 ## 1. Check Existing Documentation First
 
-Most installation, configuration, and enforcement questions are answered directly in [README.md](README.md):
+Most installation, configuration, and enforcement questions are answered directly in [README.md](README.md) and [SPEC.md](SPEC.md):
 
-- **Installation, validation, and manual updates:** See [Quick Install](README.md#quick-install-1-step) and [Installation & Management](README.md#installation--management). Remember that Antigravity does not auto-update GitHub URL or local plugin installs; reinstall manually to pull a newer release.
-- **Changing your locked model or effort:** See [Switching Your Locked Model (Live SSOT)](README.md#switching-your-locked-model-live-ssot). Edits to `~/.config/single-agy-model/config.json` (or `${XDG_CONFIG_HOME}/single-agy-model/config.json`) take effect immediately on the next turn.
-- **Unexpected blocks, subagents, or Orchestrator models:** See [Strict Consequences & Auto-Bootstrap Tradeoff](README.md#strict-consequences--auto-bootstrap-tradeoff).
-- **Native `/swarm` worker enforcement:** See [Native `/swarm` Workers](README.md#native-swarm-workers) for the verified standalone workspace `.agents/hooks.json` workaround.
-- **Trusted Computing Base boundaries:** See [Trusted Computing Base & Boundaries](README.md#trusted-computing-base--boundaries) for what this plugin can and cannot enforce.
+- **Installation, validation, and manual updates:** See [Quick Install](README.md#quick-install-1-step) and [Installation & Management](SPEC.md#installation--management). Remember that Antigravity does not auto-update GitHub URL or local plugin installs; reinstall manually to pull a newer release.
+- **Changing your locked model or effort:** See [Usage](README.md#usage) and [Configuration Schema](SPEC.md#configuration-schema). Edits to `~/.config/single-agy-model/config.json` (or `${XDG_CONFIG_HOME}/single-agy-model/config.json`) take effect immediately on the next turn.
+- **Unexpected blocks, subagents, or Orchestrator models:** See [Strict Consequences & Auto-Bootstrap Tradeoff](SPEC.md#strict-consequences--auto-bootstrap-tradeoff).
+- **Native `/swarm` worker enforcement:** See [Native `/swarm` Workers](SPEC.md#native-swarm-workers) for the verified standalone workspace `.agents/hooks.json` workaround.
+- **Trusted Computing Base boundaries:** See [Trusted Computing Base & Boundaries](SPEC.md#trusted-computing-base--boundaries) for what this plugin can and cannot enforce.
 
 ## 2. Search and Open a GitHub Issue
 

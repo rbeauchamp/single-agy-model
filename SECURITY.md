@@ -21,12 +21,12 @@ A reportable vulnerability in `single-agy-model` is:
 
 ## Out of Scope (Trusted Computing Base)
 
-The boundaries documented in [README.md](README.md#trusted-computing-base--boundaries) are outside this security policy unless the plugin's own contract changes:
+The boundaries documented in [SPEC.md](SPEC.md#trusted-computing-base--boundaries) are outside this security policy unless the plugin's own contract changes:
 
 - **Remote Agents:** Sessions executed via `--remote-agent` where the plugin and its config file are not installed in the remote environment.
 - **External CLIs and network tools:** Commands invoked via terminal tools (such as external model CLIs or direct API requests) outside Antigravity lifecycle hooks; restrict those via Antigravity's Deny permission rules.
 - **Local workstation compromise:** Any local user or process with write access to `~/.config/single-agy-model/config.json`, `~/.gemini/config/plugins/`, or `~/.gemini/config/config.json`.
-- **Host hook dispatch:** Antigravity host runtime surfaces that do not invoke lifecycle hooks or omit plugin bundles—including native `/swarm` worker conversations on Antigravity `1.5.20`, where Antigravity omits plugin-bundled hooks while still firing standalone workspace `.agents/hooks.json` hooks (see [README.md](README.md#native-swarm-workers) for the standalone workaround)—unless triggered by a defect in this plugin's manifest, hook matchers, or guard script.
+- **Host hook dispatch:** Antigravity host runtime surfaces that do not invoke lifecycle hooks or omit plugin bundles—including native `/swarm` worker conversations on Antigravity `1.5.20`, where Antigravity omits plugin-bundled hooks while still firing standalone workspace `.agents/hooks.json` hooks (see [SPEC.md](SPEC.md#native-swarm-workers) for the standalone workaround)—unless triggered by a defect in this plugin's manifest, hook matchers, or guard script.
 
 ## Response, Coordinated Disclosure & Safe Harbor
 

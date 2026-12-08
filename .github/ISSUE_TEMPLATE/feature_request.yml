@@ -49,5 +49,5 @@ body:
       options:
         - label: I searched existing issues to avoid duplicates.
           required: true
-        - label: I read README.md and CONTRIBUTING.md.
+        - label: I read README.md, SPEC.md, and CONTRIBUTING.md.
           required: true

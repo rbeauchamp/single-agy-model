@@ -94,7 +94,7 @@ body:
       options:
         - label: I confirm this is NOT an unpatched security vulnerability or model-lock bypass covered by SECURITY.md.
           required: true
-        - label: I searched existing issues and checked README.md (including Trusted Computing Base boundaries).
+        - label: I searched existing issues and checked README.md and SPEC.md (including Trusted Computing Base boundaries).
           required: true
         - label: I redacted all private paths, secrets, tokens, and proprietary data.
           required: true
