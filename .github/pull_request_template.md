@@ -3,7 +3,7 @@
 Pre-submission checklist (verify before requesting review; this comment is stripped when replaced):
 - Local checks: `make check` and `agy plugin validate --strict .` passed cleanly (plus `make test-e2e` if runtime hook behavior changed).
 - Hygiene & invariants: zero hardcoded local home paths, private identifiers, secrets, runtime model/effort defaults, root `AGENTS.md`, or AI co-author trailers.
-- Version parity: `plugin.json` and `pyproject.toml` versions stay identical when bumping versions.
+- Version parity: `plugin.json`, `pyproject.toml`, and `README.md`'s static release badge stay in lockstep; bump only in a dedicated release-prep PR (see `CONTRIBUTING.md`).
 - Security scope: respects `SECURITY.md` and Trusted Computing Base boundaries; never discloses unpatched vulnerabilities in public PRs.
 - AI assistance disclosure: if AI tools assisted materially, briefly note the scope and human verification performed in the summary or `# Mission accounting` (never via `Co-Authored-By` trailers).
 -->
