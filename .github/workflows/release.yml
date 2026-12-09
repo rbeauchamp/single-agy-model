@@ -274,7 +274,7 @@ jobs:
 
           tag = os.environ["TAG"]
           dist_dir = Path(os.environ["DIST_DIR"])
-          distributable_files = ("plugin.json", "hooks.json", "README.md", "LICENSE")
+          distributable_files = ("plugin.json", "hooks.json", "README.md", "SPEC.md", "LICENSE")
           distributable_dirs = ("assets", "rules", "scripts")
 
           commit_epoch = int(

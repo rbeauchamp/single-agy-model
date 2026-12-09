@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import textwrap
 from pathlib import Path
 from typing import cast
@@ -18,6 +20,8 @@ from xml.etree import ElementTree as ET
 
 import model_guard as guard
 import pytest
+
+from tests.test_e2e_agy import DISTRIBUTABLE_DIRS, DISTRIBUTABLE_FILES
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_JSON_PATH = REPO_ROOT / "plugin.json"
@@ -102,6 +106,19 @@ FORBIDDEN_RUNTIME_DEFAULTS = (
     "gpt-oss",
     "xhigh",
 )
+
+REPO_ONLY_COMMUNITY_DOCS = frozenset(
+    {
+        "CHANGELOG.md",
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
+        "GOVERNANCE.md",
+        "SECURITY.md",
+        "SUPPORT.md",
+    }
+)
+DISPOSABLE_COMMIT_ISO = "2026-01-01T00:00:00Z"
+DISPOSABLE_COMMIT_EPOCH = 1_767_225_600
 
 
 def _as_str_dict(value: object) -> dict[str, object]:
@@ -1407,3 +1424,358 @@ def test_readme_release_badge_is_static_and_guarded(tmp_path: Path) -> None:
     assert pyproject_res.returncode != 0
     assert "Traceback" not in pyproject_res.stderr
     assert "pyproject.toml" in pyproject_res.stderr
+
+
+def _extract_release_archive_packager() -> str:
+    """Extract the TAG/DIST_DIR archive packaging Python heredoc from release.yml's prepare step."""
+    prepare_run = _extract_release_prepare_run_script()
+    heredocs = list(
+        re.finditer(
+            r'^TAG="(?:\$TAG|\$\{TAG\})"\s+DIST_DIR="(?:\$DIST_DIR|\$\{DIST_DIR\})"\s+'
+            r"python3\s+-\s+<<'([A-Za-z_][A-Za-z0-9_]*)'\n"
+            r"(.*?)\n\1$",
+            prepare_run,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+    )
+    assert len(heredocs) == 1, (
+        "Expected exactly one TAG/DIST_DIR python3 archive packaging heredoc in release.yml "
+        "prepare step."
+    )
+    return f"{heredocs[0].group(2)}\n"
+
+
+def _run_release_archive_packager(
+    packager_script: str,
+    *,
+    cwd: Path,
+    dist_dir: Path,
+    tag: str,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute the extracted release.yml archive packager script against cwd."""
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    run_env = dict(os.environ if env is None else env)
+    run_env["TAG"] = tag
+    run_env["DIST_DIR"] = str(dist_dir)
+    return subprocess.run(
+        [sys.executable, "-"],
+        input=packager_script,
+        cwd=cwd,
+        env=run_env,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+
+
+def _extract_relative_markdown_targets(path: Path) -> set[str]:
+    """Extract normalized repo-relative Markdown link targets outside code blocks and spans."""
+    text = path.read_text(encoding="utf-8")
+    stripped = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$", "", text)
+    stripped = re.sub(r"`[^`\n]+`", "", stripped)
+    raw_targets = [
+        match.group(1)
+        for match in re.finditer(r"\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)", stripped)
+    ]
+    for ref_match in re.finditer(
+        r"(?m)^[ \t]{0,3}\[[^\]]+\]:\s*(?:<([^>\s]+)>|(\S+))",
+        stripped,
+    ):
+        ref_target = ref_match.group(1) or ref_match.group(2)
+        if ref_target is not None:
+            raw_targets.append(ref_target)
+
+    targets: set[str] = set()
+    for candidate in raw_targets:
+        raw = (
+            candidate[1:-1] if candidate.startswith("<") and candidate.endswith(">") else candidate
+        )
+        if not raw or raw.startswith("#") or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw):
+            continue
+        rel = raw.split("#", 1)[0].split("?", 1)[0].removeprefix("./")
+        if rel:
+            targets.add(rel)
+    return targets
+
+
+def _git_ls_tracked_paths(repo_dir: Path, paths: tuple[str, ...] = ()) -> set[str]:
+    """Return tracked repo-relative POSIX paths from git ls-files -z."""
+    git_bin = shutil.which("git")
+    assert git_bin is not None, "git binary must be on PATH for release packaging contract tests."
+    assert (repo_dir / ".git").exists(), f"Expected git repository at {repo_dir}"
+    cmd = [git_bin, "ls-files", "-z"]
+    if paths:
+        cmd.extend(["--", *paths])
+    res = subprocess.run(cmd, cwd=repo_dir, capture_output=True, check=False, timeout=15)
+    assert res.returncode == 0, res.stderr.decode("utf-8", errors="replace")
+    return {raw.decode("utf-8") for raw in res.stdout.split(b"\x00") if raw}
+
+
+def _inspect_release_archive(
+    archive_path: Path,
+    *,
+    prefix: str,
+    expected_mtime: int,
+) -> dict[str, tuple[int, bytes]]:
+    """Inspect a release .tar.gz archive, checking normalized metadata and returning file blobs."""
+    raw_gzip = archive_path.read_bytes()
+    assert raw_gzip[:2] == b"\x1f\x8b", f"{archive_path} is not a gzip archive"
+    assert raw_gzip[4:8] == b"\x00\x00\x00\x00", (
+        f"Expected deterministic gzip header mtime=0 in {archive_path}"
+    )
+
+    with tarfile.open(archive_path, mode="r:gz") as tf:
+        members = tf.getmembers()
+        assert members, f"Release archive {archive_path} is empty"
+        member_names = [member.name for member in members]
+        assert len(member_names) == len(set(member_names)), (
+            f"Release archive {archive_path} contains duplicate member entries"
+        )
+        for member in members:
+            assert member.isdir() or member.isfile(), f"Unexpected member type: {member.name!r}"
+            assert member.uid == 0
+            assert member.gid == 0
+            assert member.uname == ""
+            assert member.gname == ""
+            assert member.mtime == expected_mtime
+
+        file_members = {member.name: member for member in members if member.isfile()}
+        dir_names = {member.name for member in members if member.isdir()}
+        assert file_members, f"Release archive {archive_path} contains no files"
+
+        files: dict[str, tuple[int, bytes]] = {}
+        expected_dirs: set[str] = {prefix}
+        member_prefix = f"{prefix}/"
+        for member_name, member in file_members.items():
+            assert member_name.startswith(member_prefix), f"Unexpected member path: {member_name!r}"
+            rel = member_name.removeprefix(member_prefix)
+            parts = Path(rel).parts[:-1]
+            for idx in range(1, len(parts) + 1):
+                expected_dirs.add("/".join((prefix, *parts[:idx])))
+            extracted = tf.extractfile(member)
+            assert extracted is not None
+            files[rel] = (member.mode, extracted.read())
+
+        assert dir_names == expected_dirs
+        return files
+
+
+def _isolated_git_env(home_dir: Path) -> dict[str, str]:
+    """Build an isolated environment for disposable test git commits without host git config."""
+    home_dir.mkdir(parents=True, exist_ok=True)
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home_dir),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "Release Packager Test",
+        "GIT_AUTHOR_EMAIL": "release-test@example.com",
+        "GIT_COMMITTER_NAME": "Release Packager Test",
+        "GIT_COMMITTER_EMAIL": "release-test@example.com",
+        "GIT_AUTHOR_DATE": DISPOSABLE_COMMIT_ISO,
+        "GIT_COMMITTER_DATE": DISPOSABLE_COMMIT_ISO,
+    }
+
+
+def _init_disposable_release_git_repo(
+    repo_dir: Path,
+    *,
+    git_env: dict[str, str],
+    omit: frozenset[str] = frozenset(),
+    symlink_entries: dict[str, str] | None = None,
+) -> None:
+    """Create a realistic disposable git repo for release packager positive and negative checks."""
+    git_bin = shutil.which("git")
+    assert git_bin is not None, "git binary must be on PATH for release packaging contract tests."
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    symlinks = {} if symlink_entries is None else symlink_entries
+    dist_tracked = _git_ls_tracked_paths(REPO_ROOT, (*DISTRIBUTABLE_FILES, *DISTRIBUTABLE_DIRS))
+    realistic_repo_only = (
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CODE_OF_CONDUCT.md",
+        "pyproject.toml",
+        "tools/check_test_assertions.py",
+    )
+    for rel in sorted(dist_tracked | set(realistic_repo_only)):
+        if rel in omit or rel in symlinks:
+            continue
+        dst = repo_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / rel, dst)
+
+    for rel, link_target in symlinks.items():
+        dst = repo_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.symlink_to(link_target)
+
+    for git_args in (
+        ["init", "-q"],
+        ["add", "-A"],
+        ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture"],
+    ):
+        res = subprocess.run(
+            [git_bin, *git_args],
+            cwd=repo_dir,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        assert res.returncode == 0, f"git {git_args} failed:\n{res.stdout}\n{res.stderr}"
+
+
+def test_release_archive_packages_spec_and_readme_links(tmp_path: Path) -> None:
+    """Release workflow archives SPEC.md, all distributable doc links, and matches E2E staging."""
+    git_bin = shutil.which("git")
+    assert git_bin is not None
+    all_tracked = _git_ls_tracked_paths(REPO_ROOT)
+
+    readme_targets = _extract_relative_markdown_targets(README_PATH)
+    assert "SPEC.md" in readme_targets
+    assert "LICENSE" in readme_targets
+    for target in sorted(readme_targets):
+        assert target in all_tracked, f"README.md link target {target!r} is not tracked in git"
+        target_path = REPO_ROOT / target
+        assert target_path.is_file()
+        assert not target_path.is_symlink()
+
+    spec_targets = _extract_relative_markdown_targets(SPEC_PATH)
+    assert {"README.md", "hooks.json", "scripts/model_guard.py", "rules/AGENTS.md"} <= spec_targets
+    expected_readme_dist = readme_targets - REPO_ONLY_COMMUNITY_DOCS
+    assert "SPEC.md" in expected_readme_dist
+
+    packager_script = _extract_release_archive_packager()
+    tag = "v1.2.3"
+    prefix = f"single-agy-model-{tag}"
+    dist_first = tmp_path / "dist-first"
+    dist_second = tmp_path / "dist-second"
+
+    res_first = _run_release_archive_packager(
+        packager_script,
+        cwd=REPO_ROOT,
+        dist_dir=dist_first,
+        tag=tag,
+    )
+    assert res_first.returncode == 0, f"Packager failed:\n{res_first.stderr}"
+    assert res_first.stderr == ""
+
+    res_second = _run_release_archive_packager(
+        packager_script,
+        cwd=REPO_ROOT,
+        dist_dir=dist_second,
+        tag=tag,
+    )
+    assert res_second.returncode == 0, f"Second packager run failed:\n{res_second.stderr}"
+
+    archive_first = dist_first / f"{prefix}.tar.gz"
+    archive_second = dist_second / f"{prefix}.tar.gz"
+    checksums_first = dist_first / "SHA256SUMS.txt"
+    checksums_second = dist_second / "SHA256SUMS.txt"
+    archive_bytes = archive_first.read_bytes()
+    assert archive_bytes == archive_second.read_bytes()
+    assert checksums_first.read_text(encoding="utf-8") == checksums_second.read_text(
+        encoding="utf-8"
+    )
+    expected_digest = hashlib.sha256(archive_bytes).hexdigest()
+    assert checksums_first.read_text(encoding="utf-8") == f"{expected_digest}  {prefix}.tar.gz\n"
+
+    head_epoch_raw = subprocess.check_output(
+        [git_bin, "log", "-1", "--format=%ct", "HEAD"],
+        cwd=REPO_ROOT,
+        text=True,
+        timeout=15,
+    ).strip()
+    archived_files = _inspect_release_archive(
+        archive_first,
+        prefix=prefix,
+        expected_mtime=int(head_epoch_raw),
+    )
+
+    expected_e2e_payload = _git_ls_tracked_paths(
+        REPO_ROOT,
+        (*DISTRIBUTABLE_FILES, *DISTRIBUTABLE_DIRS),
+    )
+    assert "SPEC.md" in DISTRIBUTABLE_FILES
+    assert set(archived_files.keys()) == expected_e2e_payload
+    assert "SPEC.md" in archived_files
+    assert expected_readme_dist <= set(archived_files.keys())
+    assert spec_targets <= set(archived_files.keys())
+    assert REPO_ONLY_COMMUNITY_DOCS.isdisjoint(archived_files.keys())
+
+    for rel_path, (mode, content) in archived_files.items():
+        expected_mode = 0o755 if rel_path == "scripts/model_guard.py" else 0o644
+        assert mode == expected_mode, f"Unexpected mode {oct(mode)} for archived {rel_path}"
+        assert content == (REPO_ROOT / rel_path).read_bytes()
+
+
+def test_release_archive_packager_rejects_missing_or_symlinked_spec(tmp_path: Path) -> None:
+    """Extracted release.yml packager fails closed when SPEC.md is missing or symlinked."""
+    packager_script = _extract_release_archive_packager()
+    git_env = _isolated_git_env(tmp_path / "git-home")
+    tag = "v1.2.3"
+    prefix = f"single-agy-model-{tag}"
+
+    valid_repo = tmp_path / "valid-repo"
+    _init_disposable_release_git_repo(valid_repo, git_env=git_env)
+    valid_dist = tmp_path / "valid-dist"
+    valid_res = _run_release_archive_packager(
+        packager_script,
+        cwd=valid_repo,
+        dist_dir=valid_dist,
+        tag=tag,
+        env=git_env,
+    )
+    assert valid_res.returncode == 0, f"Baseline fixture failed:\n{valid_res.stderr}"
+    valid_files = _inspect_release_archive(
+        valid_dist / f"{prefix}.tar.gz",
+        prefix=prefix,
+        expected_mtime=DISPOSABLE_COMMIT_EPOCH,
+    )
+    assert "SPEC.md" in valid_files
+    assert REPO_ONLY_COMMUNITY_DOCS.isdisjoint(valid_files.keys())
+    assert "pyproject.toml" not in valid_files
+    assert "tools/check_test_assertions.py" not in valid_files
+
+    missing_repo = tmp_path / "missing-spec-repo"
+    _init_disposable_release_git_repo(
+        missing_repo,
+        git_env=git_env,
+        omit=frozenset({"SPEC.md"}),
+    )
+    missing_dist = tmp_path / "missing-spec-dist"
+    missing_res = _run_release_archive_packager(
+        packager_script,
+        cwd=missing_repo,
+        dist_dir=missing_dist,
+        tag=tag,
+        env=git_env,
+    )
+    assert missing_res.returncode != 0
+    assert "Traceback" not in missing_res.stderr
+    assert "Missing required distributable file" in missing_res.stderr
+    assert "SPEC.md" in missing_res.stderr
+    assert not (missing_dist / f"{prefix}.tar.gz").exists()
+
+    symlink_repo = tmp_path / "symlink-spec-repo"
+    _init_disposable_release_git_repo(
+        symlink_repo,
+        git_env=git_env,
+        symlink_entries={"SPEC.md": "README.md"},
+    )
+    symlink_dist = tmp_path / "symlink-spec-dist"
+    symlink_res = _run_release_archive_packager(
+        packager_script,
+        cwd=symlink_repo,
+        dist_dir=symlink_dist,
+        tag=tag,
+        env=git_env,
+    )
+    assert symlink_res.returncode != 0
+    assert "Traceback" not in symlink_res.stderr
+    assert "SPEC.md" in symlink_res.stderr
+    assert "not a regular file" in symlink_res.stderr
+    assert not (symlink_dist / "SHA256SUMS.txt").exists()

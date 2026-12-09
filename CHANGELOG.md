@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Fixed `evaluate_pre_tool_use_invoke_subagent` in `scripts/model_guard.py` so payloads combining `Subagents` with a coercible top-level `Model` (such as `"flash"`, `"pro"`, `null`, or `""`) coerce top-level `Model` alongside any coercible `Subagents` entries instead of silently allowing top-level `Model` uncoerced.
 - Replaced the dynamic `img.shields.io/github/v/release/` badge in `README.md` (which intermittently failed in GitHub's Camo image proxy with `HTTP 504` timeouts, rendering raw alt text) with a zero-API static Shields.io release badge (`release-v1.2.0-blue` linking to `/releases/latest`), guarded against dynamic badge regressions in `tests/test_hooks_contract.py` and verified for tag parity in `.github/workflows/release.yml`.
+- Included `SPEC.md` in `.github/workflows/release.yml`'s `distributable_files` (and E2E payload staging in `tests/test_e2e_agy.py`) so published release tarballs preserve `README.md` links to `SPEC.md`, guarded by executable release-packaging contract tests in `tests/test_hooks_contract.py`.
 
 ### Changed
 
