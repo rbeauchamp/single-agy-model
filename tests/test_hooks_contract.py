@@ -1351,6 +1351,17 @@ def test_readme_release_badge_is_static_and_guarded(tmp_path: Path) -> None:
         "README.md must include exactly one static SemVer Latest Release badge linking to "
         "/releases/latest."
     )
+    badge_version = ".".join(matches[0])
+    raw_manifest: object = json.loads(PLUGIN_JSON_PATH.read_text(encoding="utf-8"))
+    assert isinstance(raw_manifest, dict)
+    manifest_data = cast("dict[str, object]", raw_manifest)
+    manifest_version = manifest_data.get("version")
+    assert isinstance(manifest_version, str)
+    assert badge_version == manifest_version, (
+        f"README.md static release badge (v{badge_version}) must stay in lockstep with "
+        f"plugin.json version ({manifest_version!r}); bump plugin.json, pyproject.toml, and "
+        "README.md together in the release-prep PR."
+    )
 
     verifier_script = _extract_release_metadata_verifier()
     tag = "v1.2.3"
