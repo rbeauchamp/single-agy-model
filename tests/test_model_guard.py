@@ -61,6 +61,38 @@ def _as_obj_list(value: object) -> list[object]:
     return cast("list[object]", value)
 
 
+def _collect_json_strings(value: object) -> list[str]:
+    """Collect every string key and value inside a decoded JSON structure iteratively."""
+    strings: list[str] = []
+    stack: list[object] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            strings.append(current)
+        elif isinstance(current, dict):
+            mapping = cast("dict[object, object]", current)
+            for key, item in mapping.items():
+                stack.append(item)
+                stack.append(key)
+        elif isinstance(current, list):
+            stack.extend(cast("list[object]", current))
+    return strings
+
+
+def _assert_strict_utf8_json_dict(raw_json: str) -> dict[str, object]:
+    """Parse JSON rejecting non-RFC8259 constants and verify zero unpaired UTF-16 surrogates."""
+
+    def _reject_constant(token: str) -> object:
+        msg = f"Unexpected non-RFC8259 JSON constant: {token}"
+        raise ValueError(msg)
+
+    parsed: object = json.loads(raw_json, parse_constant=_reject_constant)
+    for text in _collect_json_strings(parsed):
+        encoded = text.encode("utf-8", errors="strict")
+        assert encoded.decode("utf-8", errors="strict") == text
+    return _as_str_dict(parsed)
+
+
 def _write_config(
     base_dir: Path,
     content: str | bytes,
@@ -204,6 +236,106 @@ def test_resolve_config_path_rejects_relative_home_dir() -> None:
     """Relative explicit home_dir fails closed."""
     with pytest.raises(guard.ConfigError, match="Invalid home_dir"):
         guard.resolve_config_path(env={}, home_dir=Path("relative/home"))
+
+
+@pytest.mark.parametrize(
+    "bad_xdg",
+    [
+        "/nonexistent/xdg-ff-" + chr(0xDCFF),
+        "/nonexistent/xdg-80-" + chr(0xDC80),
+        "relative/xdg-ff-" + chr(0xDCFF),
+        "/nonexistent/xdg-d800-" + chr(0xD800),
+    ],
+)
+def test_resolve_config_path_rejects_surrogate_xdg_config_home(
+    tmp_path: Path,
+    bad_xdg: str,
+) -> None:
+    """Surrogate-bearing XDG_CONFIG_HOME fails closed without falling back to HOME."""
+    fake_home = tmp_path / "home"
+    with pytest.raises(guard.ConfigError, match="Invalid XDG_CONFIG_HOME") as exc_info:
+        guard.load_config(env={"XDG_CONFIG_HOME": bad_xdg, "HOME": str(fake_home)})
+    msg = str(exc_info.value)
+    assert msg.encode("utf-8", errors="strict").decode("utf-8") == msg
+    assert "\\ud" in msg
+    assert not (fake_home / ".config").exists()
+
+
+@pytest.mark.parametrize(
+    "bad_home",
+    [
+        "/nonexistent/home-ff-" + chr(0xDCFF),
+        "/nonexistent/home-d800-" + chr(0xD800),
+    ],
+)
+def test_resolve_config_path_rejects_surrogate_home_and_home_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_home: str,
+) -> None:
+    """Surrogate-bearing HOME, home_dir, and Path.home() all fail closed with valid UTF-8 errors."""
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(guard.ConfigError, match="Invalid HOME") as env_exc:
+        guard.load_config(env={"HOME": bad_home})
+    env_msg = str(env_exc.value)
+    assert env_msg.encode("utf-8", errors="strict").decode("utf-8") == env_msg
+    assert "\\ud" in env_msg
+
+    with pytest.raises(guard.ConfigError, match="Invalid home_dir") as arg_exc:
+        guard.resolve_config_path(env={}, home_dir=Path(bad_home))
+    arg_msg = str(arg_exc.value)
+    assert arg_msg.encode("utf-8", errors="strict").decode("utf-8") == arg_msg
+
+    def _surrogate_home() -> Path:
+        return Path(bad_home)
+
+    monkeypatch.setattr(Path, "home", _surrogate_home)
+    with pytest.raises(guard.ConfigError, match="Invalid home directory") as detected_exc:
+        guard.resolve_config_path(env={})
+    detected_msg = str(detected_exc.value)
+    assert detected_msg.encode("utf-8", errors="strict").decode("utf-8") == detected_msg
+    assert not (tmp_path / ".config").exists()
+
+
+def test_config_path_errors_sanitize_surrogates_and_control_chars(tmp_path: Path) -> None:
+    """Direct surrogate or control-char paths emit strictly UTF-8 sanitized ConfigError text."""
+    surrogate_cfg = Path("/nonexistent/bad-" + chr(0xDCFF) + "-dir/config.json")
+    with pytest.raises(guard.ConfigError, match="unpaired UTF-16 surrogates") as ensure_exc:
+        guard.load_config(config_path=surrogate_cfg)
+    ensure_msg = str(ensure_exc.value)
+    assert ensure_msg.encode("utf-8", errors="strict").decode("utf-8") == ensure_msg
+    assert "\\udcff" in ensure_msg
+
+    with pytest.raises(guard.ConfigError, match="unpaired UTF-16 surrogates") as read_exc:
+        guard.read_config_bytes(surrogate_cfg)
+    read_msg = str(read_exc.value)
+    assert read_msg.encode("utf-8", errors="strict").decode("utf-8") == read_msg
+    assert "\\udcff" in read_msg
+
+    with pytest.raises(guard.ConfigError, match="not valid JSON") as parse_exc:
+        guard.parse_config_bytes(b"{bad", surrogate_cfg)
+    parse_msg = str(parse_exc.value)
+    assert parse_msg.encode("utf-8", errors="strict").decode("utf-8") == parse_msg
+    assert "\\udcff" in parse_msg
+
+    surrogate_seed = Path("/nonexistent/bad-" + chr(0xDCFF) + "-seed/default_config.json")
+    with pytest.raises(guard.ConfigError, match="Cannot bootstrap config") as seed_exc:
+        guard.load_config(
+            env={"XDG_CONFIG_HOME": str(tmp_path / "xdg")},
+            default_config_path=surrogate_seed,
+        )
+    seed_msg = str(seed_exc.value)
+    assert seed_msg.encode("utf-8", errors="strict").decode("utf-8") == seed_msg
+    assert "\\udcff" in seed_msg
+
+    ctrl_cfg = Path("/nonexistent/\x1b[31m\nbad/config.json")
+    with pytest.raises(guard.ConfigError, match="not found") as ctrl_exc:
+        guard.read_config_bytes(ctrl_cfg)
+    ctrl_msg = str(ctrl_exc.value)
+    assert "\x1b" not in ctrl_msg
+    assert "\\x1b" in ctrl_msg
+    assert "\\n" in ctrl_msg
 
 
 # --- Auto-Bootstrap, Non-Overwrite, & Concurrency Security Tests ---
@@ -724,6 +856,8 @@ def test_load_config_rejects_oversized_file_without_overwriting(tmp_path: Path) 
         (b'{"model":"gemini-4-neon","effort":NaN}', "Non-standard JSON constant"),
         (b'{"model":"gemini-4-neon","effort":1e999}', "Non-finite JSON number"),
         (b'{"model":"gemini-4-neon","effort":-1e999}', "Non-finite JSON number"),
+        (b'{"model":"gemini-4-neon","effort":"\\ud800"}', "Unpaired UTF-16 surrogate"),
+        (b'{"model":"gemini-4-neon","effort":"xhigh","\\udcff":1}', "Unpaired UTF-16 surrogate"),
         (b'{"model":"gemini-4-neon","effort":"xhigh","extra":true}', "unknown key"),
         (b'{"model":"gemini-4-neon"}', "missing required key"),
         (b'{"effort":"xhigh"}', "missing required key"),
@@ -1686,6 +1820,12 @@ def test_run_hook_reflects_live_config_edits_immediately_after_auto_bootstrap(
         (b'{"modelName": Infinity}', ("Non-standard JSON constant",)),
         (b'{"modelName":"gemini-4-neon-xhigh","x":1e999}', ("Non-finite JSON number",)),
         (b'{"modelName":"gemini-4-neon-xhigh","x":-1e999}', ("Non-finite JSON number",)),
+        (b'{"modelName":"\\ud800"}', ("Unpaired UTF-16 surrogate",)),
+        (b'{"\\udc00":"x","modelName":"gemini-4-neon-xhigh"}', ("Unpaired UTF-16 surrogate",)),
+        (
+            b'{"modelName":"gemini-4-neon-xhigh","note":"\\ude00\\ud83d"}',
+            ("Unpaired UTF-16 surrogate",),
+        ),
         ((b"[" * 2000) + (b"]" * 2000), ("not valid JSON", "JSON object")),
     ],
 )
@@ -1869,6 +2009,236 @@ def test_main_response_serializer_rejects_non_finite_floats(
     monkeypatch.setattr(guard, "run_hook", _return_non_finite)
     stdout = io.StringIO()
     with pytest.raises(ValueError, match="Out of range float values"):
+        guard.main(
+            argv=["model_guard.py", "pre-tool-use-invoke-subagent"],
+            stdin_stream=io.BytesIO(b"{}"),
+            stdout_stream=stdout,
+            stderr_stream=io.StringIO(),
+            config_path=cfg_path,
+        )
+    assert stdout.getvalue() == ""
+
+
+@pytest.mark.parametrize(
+    "raw_surrogate_json",
+    [
+        b'{"value":"\\ud800"}',
+        b'{"value":"\\ud83d"}',
+        b'{"value":"\\udbff"}',
+        b'{"value":"\\udc00"}',
+        b'{"value":"\\udcff"}',
+        b'{"value":"\\udfff"}',
+        b'{"value":"\\ude00\\ud83d"}',
+        b'{"value":"\\ud83dA"}',
+        b'{"value":"\\ud83d\\ud83d\\ude00"}',
+        b'{"\\ud800":"key"}',
+        b'{"nested":{"items":["ok",{"deep":"\\udc00"}]}}',
+        b'{"nested":{"\\udbff":[1,2,3]}}',
+    ],
+)
+def test_parse_json_payload_rejects_unpaired_utf16_surrogates(raw_surrogate_json: bytes) -> None:
+    """Every unpaired UTF-16 surrogate escape in JSON keys or nested values fails closed."""
+    with pytest.raises(guard.PayloadError, match="Unpaired UTF-16 surrogate"):
+        guard.parse_json_payload(raw_surrogate_json)
+
+
+def test_parse_json_payload_allows_valid_surrogate_pairs_and_escaped_backslashes() -> None:
+    """Valid UTF-16 surrogate pairs, raw UTF-8 emoji, and literal backslash text remain allowed."""
+    parsed = guard.parse_json_payload(
+        b'{"pair":"\\ud83d\\ude00","utf8":"\xf0\x9f\x98\x80","literal":"\\\\ud800"}'
+    )
+    assert parsed["pair"] == "\U0001f600"
+    assert parsed["utf8"] == "\U0001f600"
+    assert parsed["literal"] == "\\ud800"
+
+
+@pytest.mark.parametrize(
+    ("mode", "payload", "expected_field"),
+    [
+        (
+            "session-start",
+            b'{"hookEventName":"SessionStart","conversationId":"conv-\\ud800"}',
+            "session-start",
+        ),
+        (
+            "pre-invocation",
+            b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh","x":"\\udc00"}',
+            "pre-invocation",
+        ),
+        (
+            "pre-tool-use-swarm",
+            (
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm",'
+                b'"args":{"action":"add","brief":"task \\ud83d","tasks":["\\udfff"]}}}'
+            ),
+            "deny",
+        ),
+        (
+            "pre-tool-use-invoke-subagent",
+            (
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+                b'"args":{"TypeName":"browser","Model":"flash","Prompt":"hi \\ud800"}}}'
+            ),
+            "deny",
+        ),
+        (
+            "pre-tool-use-invoke-subagent",
+            (
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+                b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash",'
+                b'"Prompt":"hi \\ud800"}]}}}'
+            ),
+            "deny",
+        ),
+        (
+            "pre-tool-use-invoke-subagent",
+            (
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+                b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash","\\udcff":"x"}]}}}'
+            ),
+            "deny",
+        ),
+    ],
+)
+def test_main_rejects_unpaired_surrogates_across_all_hook_modes(
+    tmp_path: Path,
+    mode: str,
+    payload: bytes,
+    expected_field: str,
+) -> None:
+    """CLI hooks reject lone JSON surrogates across every mode and emit strict UTF-8 JSON."""
+    cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    rc = guard.main(
+        argv=["model_guard.py", mode],
+        stdin_stream=io.BytesIO(payload),
+        stdout_stream=stdout,
+        stderr_stream=stderr,
+        config_path=cfg_path,
+    )
+    assert rc == 0
+    assert stderr.getvalue() == ""
+    parsed = _assert_strict_utf8_json_dict(stdout.getvalue())
+    if expected_field == "session-start":
+        assert "terminationBehavior" not in parsed
+        steps = _as_obj_list(parsed.get("injectSteps"))
+        assert len(steps) == 1
+        err_msg = _as_str_dict(_as_str_dict(steps[0]).get("errorMessage")).get("userMessage")
+        assert isinstance(err_msg, str)
+        assert "Unpaired UTF-16 surrogate" in err_msg
+    elif expected_field == "pre-invocation":
+        assert parsed.get("terminationBehavior") == "terminate"
+        steps = _as_obj_list(parsed.get("injectSteps"))
+        err_msg = _as_str_dict(_as_str_dict(steps[0]).get("errorMessage")).get("userMessage")
+        assert isinstance(err_msg, str)
+        assert "Unpaired UTF-16 surrogate" in err_msg
+    else:
+        assert parsed.get("decision") == "deny"
+        reason = parsed.get("reason")
+        assert isinstance(reason, str)
+        assert "Unexpected error" not in reason
+        assert "Unpaired UTF-16 surrogate" in reason
+
+
+def test_main_allows_valid_surrogate_pair_in_batched_invoke_subagent(tmp_path: Path) -> None:
+    """Valid UTF-16 surrogate pairs in batched Subagents coerce cleanly to valid JSON."""
+    cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
+    payload = (
+        b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+        b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash",'
+        b'"Prompt":"Check \\ud83d\\ude00"}]}}}'
+    )
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    rc = guard.main(
+        argv=["model_guard.py", "pre-tool-use-invoke-subagent"],
+        stdin_stream=io.BytesIO(payload),
+        stdout_stream=stdout,
+        stderr_stream=stderr,
+        config_path=cfg_path,
+    )
+    assert rc == 0
+    assert stderr.getvalue() == ""
+    parsed = _assert_strict_utf8_json_dict(stdout.getvalue())
+    assert parsed == {
+        "decision": "allow",
+        "overwrite": {
+            "Subagents": [{"TypeName": "browser", "Model": "inherit", "Prompt": "Check \U0001f600"}]
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_response",
+    [
+        {"decision": "allow", "overwrite": {"Prompt": "bad " + chr(0xD800)}},
+        {"decision": "allow", "overwrite": {chr(0xDCFF): "bad-key"}},
+        {
+            "decision": "allow",
+            "overwrite": {"Subagents": [{"Model": "inherit", "Prompt": "bad " + chr(0xDC00)}]},
+        },
+        {
+            "injectSteps": [{"errorMessage": {"userMessage": "corrupt " + chr(0xDCFF)}}],
+            "terminationBehavior": "terminate",
+        },
+    ],
+)
+def test_main_response_serializer_rejects_unpaired_surrogates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_response: guard.HookResponse,
+) -> None:
+    """Response serializer raises ValueError before stdout.write on any lone surrogate."""
+    cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
+
+    def _return_surrogate(
+        mode: guard.HookMode,
+        stdin_stream: object,
+        *,
+        config_path: Path | None = None,
+        env: object = None,
+        max_stdin_bytes: int = guard.MAX_STDIN_BYTES,
+    ) -> guard.HookResponse:
+        del mode, stdin_stream, config_path, env, max_stdin_bytes
+        return bad_response
+
+    monkeypatch.setattr(guard, "run_hook", _return_surrogate)
+    stdout = io.StringIO()
+    with pytest.raises(ValueError, match="Unpaired UTF-16 surrogate"):
+        guard.main(
+            argv=["model_guard.py", "pre-tool-use-invoke-subagent"],
+            stdin_stream=io.BytesIO(b"{}"),
+            stdout_stream=stdout,
+            stderr_stream=io.StringIO(),
+            config_path=cfg_path,
+        )
+    assert stdout.getvalue() == ""
+
+
+def test_main_response_serializer_rejects_cyclic_overwrite_without_hanging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cyclic container in response terminates surrogate scan and raises ValueError cleanly."""
+    cfg_path = _write_config(tmp_path, '{"model": "gemini-4-neon", "effort": "xhigh"}')
+    cyclic_list: list[object] = []
+    cyclic_list.append(cyclic_list)
+
+    def _return_cyclic(
+        mode: guard.HookMode,
+        stdin_stream: object,
+        *,
+        config_path: Path | None = None,
+        env: object = None,
+        max_stdin_bytes: int = guard.MAX_STDIN_BYTES,
+    ) -> guard.PreToolUseOverwriteAllowResponse:
+        del mode, stdin_stream, config_path, env, max_stdin_bytes
+        return {"decision": "allow", "overwrite": {"Subagents": cyclic_list}}
+
+    monkeypatch.setattr(guard, "run_hook", _return_cyclic)
+    stdout = io.StringIO()
+    with pytest.raises(ValueError, match="Circular reference"):
         guard.main(
             argv=["model_guard.py", "pre-tool-use-invoke-subagent"],
             stdin_stream=io.BytesIO(b"{}"),
