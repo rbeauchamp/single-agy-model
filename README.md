@@ -1,6 +1,6 @@
 # Single AGY Model
 
-[![CI](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml/badge.svg)](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/badge/release-v1.2.1-blue)](https://github.com/rbeauchamp/single-agy-model/releases/latest) [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](CONTRIBUTING.md#core-plugin--security-invariants) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml/badge.svg)](https://github.com/rbeauchamp/single-agy-model/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/badge/release-v1.2.2-blue)](https://github.com/rbeauchamp/single-agy-model/releases/latest) [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](CONTRIBUTING.md#core-plugin--security-invariants) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 An Antigravity plugin that stops your sessions, helper agents, and swarm delegations from silently falling back to a weaker model, lower reasoning effort, or mixed planner model across the desktop app, editor, and terminal. Install it in one command and go—it locks every turn to one locally chosen model before a single token is spent, creates its own settings file on the first run, and picks up edits on the next turn.
 

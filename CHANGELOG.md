@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-11
+
+### Fixed
+
+- Fixed a fail-open `protojson` bypass on unpaired UTF-16 surrogates (`U+D800`..`U+DFFF`) in `scripts/model_guard.py` by iteratively rejecting unpaired surrogates during strict JSON input parsing (`_parse_strict_json_object`), validating `XDG_CONFIG_HOME`/`HOME`/`home_dir` and config paths as strict UTF-8, escaping surrogates and control characters in interpolated error paths via `_format_path_for_message`, and enforcing a final strict UTF-8 scalar check in `_serialize_response` before writing stdout, with `SPEC.md` alignment and unit, CLI, and `/bin/sh` regression tests (`#27`, `#28`).
+
 ## [1.2.1] - 2026-12-09
 
 ### Added
@@ -86,7 +92,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Hardened `HOME` and `XDG_CONFIG_HOME` validation against empty/relative/NUL paths, added `MAX_JSON_NUMBER_CHARS` bounds against Python 3.9 quadratic integer parsing (CVE-2020-10735), bounded chunked stdin reads across short reads, duplicate JSON key rejection, and `O_NONBLOCK` + `fstat` regular-file config checks.
 
-[Unreleased]: https://github.com/rbeauchamp/single-agy-model/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/rbeauchamp/single-agy-model/compare/v1.2.2...HEAD
+[1.2.2]: https://github.com/rbeauchamp/single-agy-model/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/rbeauchamp/single-agy-model/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/rbeauchamp/single-agy-model/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/rbeauchamp/single-agy-model/compare/v1.0.1...v1.1.0
