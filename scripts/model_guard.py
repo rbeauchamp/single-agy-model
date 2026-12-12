@@ -6,7 +6,8 @@ This script uses Python 3.9+ standard library modules exclusively and reads the
 single-source-of-truth configuration file fresh on every invocation from:
 
 - ``${XDG_CONFIG_HOME}/single-agy-model/config.json`` when ``XDG_CONFIG_HOME`` is set
-  to a non-empty absolute path (per the XDG Base Directory Specification).
+  to a non-empty, NUL-free, valid UTF-8 absolute path (per the XDG Base Directory
+  Specification; non-UTF-8 values fail closed).
 - ``~/.config/single-agy-model/config.json`` otherwise.
 
 No default model or effort is hardcoded in runtime code. If the resolved config
@@ -77,6 +78,8 @@ MAX_JSON_NUMBER_CHARS: Final[int] = 4300
 READ_CHUNK_BYTES: Final[int] = 8192
 MAX_DISPLAY_VALUE_CHARS: Final[int] = 120
 EXPECTED_CLI_ARGC: Final[int] = 2
+SURROGATE_CODE_POINT_MIN: Final[int] = 0xD800
+SURROGATE_CODE_POINT_MAX: Final[int] = 0xDFFF
 
 DIR_MODE: Final[int] = 0o700
 CONFIG_FILE_MODE: Final[int] = 0o600
@@ -175,7 +178,7 @@ class ConfigError(ValueError):
 
 
 class _StrictJsonError(ValueError):
-    """Internal error raised for strict JSON violations (duplicates, non-finite, big nums)."""
+    """Internal error for strict JSON violations (duplicates, surrogates, non-finite, big nums)."""
 
 
 class _ConfigDetailError(ValueError):
@@ -270,6 +273,51 @@ def _assert_never(value: NoReturn) -> NoReturn:
     raise AssertionError(msg)
 
 
+def _contains_surrogate(value: str) -> bool:
+    """Return True if ``value`` contains any unpaired UTF-16 surrogate (U+D800..U+DFFF)."""
+    if value.isascii():
+        return False
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return True
+    else:
+        return False
+
+
+def _validate_no_surrogates(
+    value: object,
+    *,
+    error_cls: type[ValueError],
+    context: str,
+) -> None:
+    """Reject unpaired UTF-16 surrogates iteratively in any nested string key or value."""
+    stack: list[object] = [value]
+    seen_containers: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _contains_surrogate(current):
+                msg = f"Unpaired UTF-16 surrogate in {context} is not permitted."
+                raise error_cls(msg)
+        elif isinstance(current, dict):
+            mapping = cast("dict[object, object]", current)
+            obj_id = id(mapping)
+            if obj_id in seen_containers:
+                continue
+            seen_containers.add(obj_id)
+            for key, item in mapping.items():
+                stack.append(item)
+                stack.append(key)
+        elif isinstance(current, (list, tuple)):
+            seq = cast("list[object] | tuple[object, ...]", current)
+            obj_id = id(seq)
+            if obj_id in seen_containers:
+                continue
+            seen_containers.add(obj_id)
+            stack.extend(seq)
+
+
 def _format_value_for_message(value: object) -> str:
     """Render an untrusted value safely as bounded ASCII for user-facing error text."""
     if isinstance(value, str):
@@ -282,9 +330,23 @@ def _format_value_for_message(value: object) -> str:
     return f"<{type(value).__name__}>"
 
 
+def _format_path_for_message(path: Path | str) -> str:
+    """Render a filesystem path safely for error text without surrogates or control chars."""
+    raw = os.fspath(path)
+    if raw.isascii() and raw.isprintable():
+        return raw
+    return "".join(
+        ascii(ch)[1:-1]
+        if (SURROGATE_CODE_POINT_MIN <= ord(ch) <= SURROGATE_CODE_POINT_MAX or not ch.isprintable())
+        else ch
+        for ch in raw
+    )
+
+
 def _format_config_guidance(config_path: Path, detail: str) -> str:
     """Format an actionable fail-closed error showing config path and required 4-line JSON."""
-    return f"{detail} Create or fix '{config_path}' with:\n{CONFIG_SNIPPET}"
+    safe_path = _format_path_for_message(config_path)
+    return f"{detail} Create or fix '{safe_path}' with:\n{CONFIG_SNIPPET}"
 
 
 def _error_session_start(message: str) -> SessionStartErrorResponse:
@@ -378,7 +440,7 @@ def _parse_strict_json_object(
     max_bytes: int,
     label: str,
 ) -> dict[str, object]:
-    """Strictly decode bounded UTF-8 bytes into a JSON object without duplicate keys."""
+    """Strictly decode bounded UTF-8 bytes into a JSON object without duplicate keys/surrogates."""
     if len(raw_bytes) > max_bytes:
         msg = f"{label} exceeded the {max_bytes}-byte limit."
         raise ValueError(msg)
@@ -405,6 +467,8 @@ def _parse_strict_json_object(
         msg = f"{label} is not valid JSON."
         raise ValueError(msg) from exc
 
+    _validate_no_surrogates(parsed, error_cls=_StrictJsonError, context=label)
+
     narrowed = _narrow_str_dict(parsed)
     if narrowed is None:
         msg = f"{label} must be a JSON object."
@@ -413,12 +477,12 @@ def _parse_strict_json_object(
 
 
 def _validate_absolute_home(candidate: Path, source: str) -> Path:
-    """Verify a resolved home directory is non-empty, NUL-free, and absolute."""
+    """Verify a resolved home directory is non-empty, NUL-free, valid UTF-8, and absolute."""
     raw = os.fspath(candidate)
-    if raw == "" or "\x00" in raw or not candidate.is_absolute():
+    if raw == "" or "\x00" in raw or _contains_surrogate(raw) or not candidate.is_absolute():
         msg = (
             f"Invalid {source} directory ({_format_value_for_message(raw)}): "
-            "must be a non-empty absolute path to locate "
+            "must be a non-empty valid UTF-8 absolute path to locate "
             f"~/.config/{CONFIG_DIR_NAME}/{CONFIG_FILE_NAME}."
         )
         raise ConfigError(msg)
@@ -432,6 +496,14 @@ def resolve_config_path(
     """Resolve the SSOT config path per the XDG Base Directory Specification."""
     effective_env: Mapping[str, str] = os.environ if env is None else env
     xdg_config_home = effective_env.get("XDG_CONFIG_HOME", "")
+    if _contains_surrogate(xdg_config_home):
+        msg = (
+            "Invalid XDG_CONFIG_HOME environment variable "
+            f"({_format_value_for_message(xdg_config_home)}): "
+            "must be valid UTF-8 to locate "
+            f"${{XDG_CONFIG_HOME}}/{CONFIG_DIR_NAME}/{CONFIG_FILE_NAME}."
+        )
+        raise ConfigError(msg)
     if xdg_config_home != "" and "\x00" not in xdg_config_home:
         xdg_path = Path(xdg_config_home)
         if xdg_path.is_absolute():
@@ -441,10 +513,10 @@ def resolve_config_path(
         base_home = _validate_absolute_home(home_dir, "home_dir")
     elif "HOME" in effective_env:
         raw_home = effective_env["HOME"]
-        if raw_home == "" or "\x00" in raw_home:
+        if raw_home == "" or "\x00" in raw_home or _contains_surrogate(raw_home):
             msg = (
                 f"Invalid HOME environment variable ({_format_value_for_message(raw_home)}): "
-                "must be a non-empty absolute path to locate "
+                "must be a non-empty valid UTF-8 absolute path to locate "
                 f"~/.config/{CONFIG_DIR_NAME}/{CONFIG_FILE_NAME}."
             )
             raise ConfigError(msg)
@@ -469,6 +541,9 @@ def _open_regular_file_fd(file_path: Path, label: str) -> int:
     if "\x00" in path_str:
         msg = f"Invalid {label} path containing NUL byte."
         raise _ConfigDetailError(msg)
+    if _contains_surrogate(path_str):
+        msg = f"Invalid {label} path containing unpaired UTF-16 surrogates."
+        raise _ConfigDetailError(msg)
 
     flags = os.O_RDONLY
     if hasattr(os, "O_NONBLOCK"):
@@ -476,31 +551,33 @@ def _open_regular_file_fd(file_path: Path, label: str) -> int:
     if hasattr(os, "O_CLOEXEC"):
         flags |= os.O_CLOEXEC
 
+    safe_path = _format_path_for_message(file_path)
     try:
         return os.open(path_str, flags)
     except FileNotFoundError as exc:
-        msg = f"{label} not found at '{file_path}'."
+        msg = f"{label} not found at '{safe_path}'."
         raise _ConfigDetailError(msg) from exc
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
-        msg = f"Cannot open {label} '{file_path}' ({reason})."
+        msg = f"Cannot open {label} '{safe_path}' ({reason})."
         raise _ConfigDetailError(msg) from exc
 
 
 def _read_regular_fd(fd: int, file_path: Path, max_bytes: int, label: str) -> bytes:
     """Verify an open file descriptor is a regular file and read up to ``max_bytes``."""
+    safe_path = _format_path_for_message(file_path)
     try:
         file_stat = os.fstat(fd)
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
-        msg = f"Failed inspecting {label} '{file_path}' ({reason})."
+        msg = f"Failed inspecting {label} '{safe_path}' ({reason})."
         raise _ConfigDetailError(msg) from exc
 
     if not stat.S_ISREG(file_stat.st_mode):
-        msg = f"{label} path '{file_path}' is not a regular file."
+        msg = f"{label} path '{safe_path}' is not a regular file."
         raise _ConfigDetailError(msg)
     if file_stat.st_size > max_bytes:
-        msg = f"{label} '{file_path}' exceeded the {max_bytes}-byte limit."
+        msg = f"{label} '{safe_path}' exceeded the {max_bytes}-byte limit."
         raise _ConfigDetailError(msg)
 
     chunks: list[bytes] = []
@@ -514,12 +591,12 @@ def _read_regular_fd(fd: int, file_path: Path, max_bytes: int, label: str) -> by
             total += len(chunk)
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
-        msg = f"Failed reading {label} '{file_path}' ({reason})."
+        msg = f"Failed reading {label} '{safe_path}' ({reason})."
         raise _ConfigDetailError(msg) from exc
 
     raw = b"".join(chunks)
     if len(raw) > max_bytes:
-        msg = f"{label} '{file_path}' exceeded the {max_bytes}-byte limit."
+        msg = f"{label} '{safe_path}' exceeded the {max_bytes}-byte limit."
         raise _ConfigDetailError(msg)
     return raw
 
@@ -619,12 +696,13 @@ def parse_config_bytes(
     max_bytes: int = MAX_CONFIG_BYTES,
 ) -> ModelPolicyConfig:
     """Validate raw SSOT config bytes against the closed ``{model, effort}`` schema."""
+    safe_path = _format_path_for_message(config_path)
     try:
         return _validate_config_bytes(
             raw_bytes,
             config_path,
             max_bytes=max_bytes,
-            label=f"Config file '{config_path}'",
+            label=f"Config file '{safe_path}'",
         )
     except _ConfigDetailError as exc:
         msg = _format_config_guidance(config_path, str(exc))
@@ -637,18 +715,19 @@ def _load_validated_seed_bytes(
     max_bytes: int,
 ) -> bytes:
     """Read and strictly validate the bundled seed file before creating any user config files."""
+    safe_seed = _format_path_for_message(seed_path)
     try:
         seed_bytes = _read_regular_file_bytes(seed_path, max_bytes, "Bundled default config")
         _validate_config_bytes(
             seed_bytes,
             seed_path,
             max_bytes=max_bytes,
-            label=f"Bundled default config '{seed_path}'",
+            label=f"Bundled default config '{safe_seed}'",
         )
     except _ConfigDetailError as exc:
         msg = _format_config_guidance(
             config_path,
-            f"Cannot bootstrap config from bundled default '{seed_path}': {exc}",
+            f"Cannot bootstrap config from bundled default '{safe_seed}': {exc}",
         )
         raise ConfigError(msg) from exc
     return seed_bytes
@@ -664,14 +743,15 @@ def _open_bootstrap_dir_fd(parent_dir: Path, config_path: Path) -> int:
     if hasattr(os, "O_CLOEXEC"):
         flags |= os.O_CLOEXEC
 
+    safe_parent = _format_path_for_message(parent_dir)
     try:
         return os.open(os.fspath(parent_dir), flags)
     except OSError as exc:
         if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and parent_dir.is_symlink()):
-            detail = f"Refusing to bootstrap config inside symlinked directory '{parent_dir}'."
+            detail = f"Refusing to bootstrap config inside symlinked directory '{safe_parent}'."
         else:
             reason = exc.strerror or type(exc).__name__
-            detail = f"Cannot open config directory '{parent_dir}' ({reason})."
+            detail = f"Cannot open config directory '{safe_parent}' ({reason})."
         msg = _format_config_guidance(config_path, detail)
         raise ConfigError(msg) from exc
 
@@ -684,6 +764,7 @@ def _create_temp_config_fd(dir_fd: int, config_path: Path) -> tuple[str, int]:
     if hasattr(os, "O_CLOEXEC"):
         flags |= os.O_CLOEXEC
 
+    safe_parent = _format_path_for_message(config_path.parent)
     last_exc: OSError | None = None
     for _ in range(TEMP_FILE_MAX_ATTEMPTS):
         tmp_name = f".{config_path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
@@ -696,7 +777,7 @@ def _create_temp_config_fd(dir_fd: int, config_path: Path) -> tuple[str, int]:
             reason = exc.strerror or type(exc).__name__
             msg = _format_config_guidance(
                 config_path,
-                f"Cannot create temporary bootstrap file in '{config_path.parent}' ({reason}).",
+                f"Cannot create temporary bootstrap file in '{safe_parent}' ({reason}).",
             )
             raise ConfigError(msg) from exc
         else:
@@ -705,13 +786,14 @@ def _create_temp_config_fd(dir_fd: int, config_path: Path) -> tuple[str, int]:
     reason = (last_exc.strerror if last_exc is not None else None) or "File exists"
     msg = _format_config_guidance(
         config_path,
-        f"Cannot create unique temporary bootstrap file in '{config_path.parent}' ({reason}).",
+        f"Cannot create unique temporary bootstrap file in '{safe_parent}' ({reason}).",
     )
     raise ConfigError(msg) from last_exc
 
 
 def _write_all_fd(fd: int, data: bytes, config_path: Path) -> None:
     """Write all bytes in ``data`` to ``fd``, handling short writes cleanly."""
+    safe_config = _format_path_for_message(config_path)
     view = memoryview(data)
     written = 0
     while written < len(view):
@@ -721,13 +803,13 @@ def _write_all_fd(fd: int, data: bytes, config_path: Path) -> None:
             reason = exc.strerror or type(exc).__name__
             msg = _format_config_guidance(
                 config_path,
-                f"Cannot write temporary bootstrap config for '{config_path}' ({reason}).",
+                f"Cannot write temporary bootstrap config for '{safe_config}' ({reason}).",
             )
             raise ConfigError(msg) from exc
         if chunk_len <= 0:
             msg = _format_config_guidance(
                 config_path,
-                f"Cannot write temporary bootstrap config for '{config_path}' (short write).",
+                f"Cannot write temporary bootstrap config for '{safe_config}' (short write).",
             )
             raise ConfigError(msg)
         written += chunk_len
@@ -735,19 +817,21 @@ def _write_all_fd(fd: int, data: bytes, config_path: Path) -> None:
 
 def _close_bootstrap_tmp_fd(fd: int, config_path: Path) -> None:
     """Close temporary bootstrap file descriptor, wrapping flush/close errors as ConfigError."""
+    safe_config = _format_path_for_message(config_path)
     try:
         os.close(fd)
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
         msg = _format_config_guidance(
             config_path,
-            f"Cannot finalize temporary bootstrap config for '{config_path}' ({reason}).",
+            f"Cannot finalize temporary bootstrap config for '{safe_config}' ({reason}).",
         )
         raise ConfigError(msg) from exc
 
 
 def _link_bootstrap_config(dir_fd: int, tmp_name: str, config_path: Path) -> None:
     """Atomically publish ``tmp_name`` to ``config_path.name`` without overwriting."""
+    safe_config = _format_path_for_message(config_path)
     try:
         os.link(tmp_name, config_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except FileExistsError:
@@ -765,10 +849,10 @@ def _link_bootstrap_config(dir_fd: int, tmp_name: str, config_path: Path) -> Non
         if exc.errno in unsupported_link_errnos:
             detail = (
                 f"Filesystem does not support atomic non-overwriting link for "
-                f"'{config_path}' ({reason}); refusing to overwrite."
+                f"'{safe_config}' ({reason}); refusing to overwrite."
             )
         else:
-            detail = f"Cannot publish bootstrap config '{config_path}' ({reason})."
+            detail = f"Cannot publish bootstrap config '{safe_config}' ({reason})."
         msg = _format_config_guidance(config_path, detail)
         raise ConfigError(msg) from exc
 
@@ -812,7 +896,14 @@ def ensure_config(
     if "\x00" in path_str:
         msg = _format_config_guidance(resolved_path, "Invalid config path containing NUL byte.")
         raise ConfigError(msg)
+    if _contains_surrogate(path_str):
+        msg = _format_config_guidance(
+            resolved_path,
+            "Invalid config path containing unpaired UTF-16 surrogates.",
+        )
+        raise ConfigError(msg)
 
+    safe_resolved = _format_path_for_message(resolved_path)
     try:
         os.lstat(path_str)
     except FileNotFoundError:
@@ -821,7 +912,7 @@ def ensure_config(
         reason = exc.strerror or type(exc).__name__
         msg = _format_config_guidance(
             resolved_path,
-            f"Cannot inspect config path '{resolved_path}' ({reason}).",
+            f"Cannot inspect config path '{safe_resolved}' ({reason}).",
         )
         raise ConfigError(msg) from exc
     else:
@@ -830,7 +921,7 @@ def ensure_config(
     if resolved_path.name in {"", ".", ".."}:
         msg = _format_config_guidance(
             resolved_path,
-            f"Invalid config filename for '{resolved_path}'.",
+            f"Invalid config filename for '{safe_resolved}'.",
         )
         raise ConfigError(msg)
 
@@ -838,13 +929,14 @@ def ensure_config(
     seed_bytes = _load_validated_seed_bytes(seed_path, resolved_path, max_bytes)
 
     parent_dir = resolved_path.parent
+    safe_parent = _format_path_for_message(parent_dir)
     try:
         parent_dir.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
         msg = _format_config_guidance(
             resolved_path,
-            f"Cannot create config directory '{parent_dir}' ({reason}).",
+            f"Cannot create config directory '{safe_parent}' ({reason}).",
         )
         raise ConfigError(msg) from exc
 
@@ -1224,6 +1316,7 @@ def evaluate_pre_tool_use_invoke_subagent(
 
 def _serialize_response(response: HookResponse) -> str:
     """Serialize a hook response as strict compact ASCII-only JSON with a trailing newline."""
+    _validate_no_surrogates(response, error_cls=ValueError, context="hook response")
     return json.dumps(response, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n"
 
 

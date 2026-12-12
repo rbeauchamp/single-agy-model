@@ -700,6 +700,256 @@ def test_hooks_reject_cwd_config_bypass_and_no_cwd_creation_on_bad_home(tmp_path
         assert not (clean_root / ".config").exists()
 
 
+def test_hooks_reject_non_utf8_xdg_and_home_surrogateescape_live_sh(tmp_path: Path) -> None:
+    """Non-UTF-8 POSIX XDG_CONFIG_HOME and HOME fail closed with strict UTF-8 JSON across hooks."""
+    session_cmd, pre_inv_cmd, pre_tool_cmds = _extract_hook_commands()
+    swarm_cmd = pre_tool_cmds["^swarm$"]
+    subagent_cmd = pre_tool_cmds["^invoke_subagent$"]
+
+    valid_home = tmp_path / "valid-home"
+    valid_home.mkdir()
+    bad_xdg_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(valid_home),
+        "XDG_CONFIG_HOME": os.fsdecode(b"/nonexistent/bad-\xff-xdg"),
+    }
+    bad_home_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.fsdecode(b"/nonexistent/bad-\xfe-home"),
+    }
+
+    for env, expected_fragment in (
+        (bad_xdg_env, "Invalid XDG_CONFIG_HOME"),
+        (bad_home_env, "Invalid HOME"),
+    ):
+        sess = _run_sh(session_cmd, b'{"hookEventName":"SessionStart"}', cwd=REPO_ROOT, env=env)
+        assert sess.returncode == 0
+        sess_json = _assert_strict_utf8_json_bytes(sess.stdout)
+        assert "terminationBehavior" not in sess_json
+        sess_msg = _extract_injected_error_message(sess_json)
+        assert FALLBACK_GUARD_ERROR not in sess_msg
+        assert UNEXPECTED_GUARD_ERROR not in sess_msg
+        assert expected_fragment in sess_msg
+
+        inv = _run_sh(
+            pre_inv_cmd,
+            b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
+            cwd=REPO_ROOT,
+            env=env,
+        )
+        assert inv.returncode == 0
+        inv_json = _assert_strict_utf8_json_bytes(inv.stdout)
+        assert inv_json.get("terminationBehavior") == "terminate"
+        inv_msg = _extract_injected_error_message(inv_json)
+        assert FALLBACK_GUARD_ERROR not in inv_msg
+        assert UNEXPECTED_GUARD_ERROR not in inv_msg
+        assert expected_fragment in inv_msg
+
+        swarm = _run_sh(
+            swarm_cmd,
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"action":"add"}}}',
+            cwd=REPO_ROOT,
+            env=env,
+        )
+        assert swarm.returncode == 0
+        _assert_intended_deny(_assert_strict_utf8_json_bytes(swarm.stdout), expected_fragment)
+
+        sub = _run_sh(
+            subagent_cmd,
+            (
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+                b'"args":{"TypeName":"browser","Model":"flash"}}}'
+            ),
+            cwd=REPO_ROOT,
+            env=env,
+        )
+        assert sub.returncode == 0
+        _assert_intended_deny(_assert_strict_utf8_json_bytes(sub.stdout), expected_fragment)
+
+    assert not (valid_home / ".config").exists()
+
+
+def test_hooks_reject_lone_surrogate_json_escapes_live_sh(tmp_path: Path) -> None:
+    """Exact hooks.json commands reject lone UTF-16 JSON escapes across all modes and batches."""
+    session_cmd, pre_inv_cmd, pre_tool_cmds = _extract_hook_commands()
+    swarm_cmd = pre_tool_cmds["^swarm$"]
+    subagent_cmd = pre_tool_cmds["^invoke_subagent$"]
+    env = _env_with_xdg(tmp_path / "xdg")
+
+    sess = _run_sh(
+        session_cmd,
+        b'{"hookEventName":"SessionStart","conversationId":"bad-\\ud800"}',
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert sess.returncode == 0
+    sess_json = _assert_strict_utf8_json_bytes(sess.stdout)
+    assert "terminationBehavior" not in sess_json
+    sess_msg = _extract_injected_error_message(sess_json)
+    assert FALLBACK_GUARD_ERROR not in sess_msg
+    assert "Unpaired UTF-16 surrogate" in sess_msg
+
+    inv = _run_sh(
+        pre_inv_cmd,
+        b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh","x":"\\udc00"}',
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert inv.returncode == 0
+    inv_json = _assert_strict_utf8_json_bytes(inv.stdout)
+    assert inv_json.get("terminationBehavior") == "terminate"
+    inv_msg = _extract_injected_error_message(inv_json)
+    assert FALLBACK_GUARD_ERROR not in inv_msg
+    assert "Unpaired UTF-16 surrogate" in inv_msg
+
+    swarm = _run_sh(
+        swarm_cmd,
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm",'
+            b'"args":{"action":"add","brief":"\\ude00\\ud83d"}}}'
+        ),
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert swarm.returncode == 0
+    _assert_intended_deny(_assert_strict_utf8_json_bytes(swarm.stdout), "Unpaired UTF-16 surrogate")
+
+    for bad_sub_payload in (
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"TypeName":"browser","Model":"flash","Prompt":"hi \\ud800"}}}'
+        ),
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash",'
+            b'"Prompt":"hi \\ud800"}]}}}'
+        ),
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash","\\udcff":"v"}]}}}'
+        ),
+    ):
+        sub = _run_sh(subagent_cmd, bad_sub_payload, cwd=REPO_ROOT, env=env)
+        assert sub.returncode == 0
+        _assert_intended_deny(
+            _assert_strict_utf8_json_bytes(sub.stdout),
+            "Unpaired UTF-16 surrogate",
+        )
+
+    valid_pair = _run_sh(
+        subagent_cmd,
+        (
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+            b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash",'
+            b'"Prompt":"ok \\ud83d\\ude00"}]}}}'
+        ),
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert valid_pair.returncode == 0
+    assert _assert_strict_utf8_json_bytes(valid_pair.stdout) == {
+        "decision": "allow",
+        "overwrite": {
+            "Subagents": [{"TypeName": "browser", "Model": "inherit", "Prompt": "ok \U0001f600"}]
+        },
+    }
+
+
+def test_hooks_shell_fallback_on_serialize_response_surrogate_error(tmp_path: Path) -> None:
+    """Defense-in-depth _serialize_response ValueError exits non-zero into || printf fallback."""
+    session_cmd, pre_inv_cmd, pre_tool_cmds = _extract_hook_commands()
+    swarm_cmd = pre_tool_cmds["^swarm$"]
+    subagent_cmd = pre_tool_cmds["^invoke_subagent$"]
+
+    wrapper_dir = tmp_path / "scripts"
+    wrapper_dir.mkdir(parents=True)
+    scripts_dir_literal = repr(str(REPO_ROOT / "scripts"))
+    wrapper = wrapper_dir / "model_guard.py"
+    wrapper.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env python3
+            import sys
+
+            sys.path.insert(0, {scripts_dir_literal})
+            import model_guard as guard
+
+
+            def _bad_run_hook(
+                mode,
+                stdin_stream,
+                *,
+                config_path=None,
+                env=None,
+                max_stdin_bytes=0,
+            ):
+                del stdin_stream, config_path, env, max_stdin_bytes
+                if mode == "session-start":
+                    msg = "x " + chr(0xD800)
+                    return {{"injectSteps": [{{"errorMessage": {{"userMessage": msg}}}}]}}
+                if mode == "pre-invocation":
+                    msg = "x " + chr(0xD800)
+                    return {{
+                        "injectSteps": [{{"errorMessage": {{"userMessage": msg}}}}],
+                        "terminationBehavior": "terminate",
+                    }}
+                return {{
+                    "decision": "allow",
+                    "overwrite": {{"Subagents": [{{"Model": "inherit", "Prompt": chr(0xDCFF)}}]}},
+                }}
+
+
+            guard.run_hook = _bad_run_hook
+            raise SystemExit(guard.main())
+            """
+        ),
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    env = _env_with_xdg(tmp_path / "xdg")
+
+    sess = _run_sh(session_cmd, b'{"hookEventName":"SessionStart"}', cwd=tmp_path, env=env)
+    assert sess.returncode == 0
+    assert sess.stdout.count(b"\n") == 1
+    assert "Unpaired UTF-16 surrogate" in sess.stderr.decode("utf-8", errors="replace")
+    sess_json = _assert_strict_utf8_json_bytes(sess.stdout)
+    assert "terminationBehavior" not in sess_json
+    assert FALLBACK_GUARD_ERROR in _extract_injected_error_message(sess_json)
+
+    inv = _run_sh(
+        pre_inv_cmd,
+        b'{"hookEventName":"PreInvocation","modelName":"gemini-4-neon-xhigh"}',
+        cwd=tmp_path,
+        env=env,
+    )
+    assert inv.returncode == 0
+    assert inv.stdout.count(b"\n") == 1
+    assert "Unpaired UTF-16 surrogate" in inv.stderr.decode("utf-8", errors="replace")
+    inv_json = _assert_strict_utf8_json_bytes(inv.stdout)
+    assert inv_json.get("terminationBehavior") == "terminate"
+    assert FALLBACK_GUARD_ERROR in _extract_injected_error_message(inv_json)
+
+    for tool_cmd, payload in (
+        (
+            swarm_cmd,
+            b'{"hookEventName":"PreToolUse","toolCall":{"name":"swarm","args":{"action":"add"}}}',
+        ),
+        (
+            subagent_cmd,
+            (
+                b'{"hookEventName":"PreToolUse","toolCall":{"name":"invoke_subagent",'
+                b'"args":{"TypeName":"browser","Model":"flash"}}}'
+            ),
+        ),
+    ):
+        tool_res = _run_sh(tool_cmd, payload, cwd=tmp_path, env=env)
+        assert tool_res.returncode == 0
+        assert tool_res.stdout.count(b"\n") == 1
+        assert "Unpaired UTF-16 surrogate" in tool_res.stderr.decode("utf-8", errors="replace")
+        tool_json = _assert_strict_utf8_json_bytes(tool_res.stdout)
+        assert FALLBACK_GUARD_ERROR in _extract_deny_reason(tool_json)
+
+
 def test_guard_runs_under_current_and_system_python_isolated(tmp_path: Path) -> None:
     """Guard auto-bootstraps and enforces with -I under current Python and /usr/bin/python3."""
     interpreters: list[str] = [sys.executable]
@@ -816,6 +1066,25 @@ def test_guard_runs_under_current_and_system_python_isolated(tmp_path: Path) -> 
             )
         )
         _assert_intended_deny(parsed_overflow, "Non-finite JSON number")
+
+        res_lone_surrogate = subprocess.run(
+            [interp, "-I", str(GUARD_SCRIPT_PATH), "pre-tool-use-invoke-subagent"],
+            input=(
+                b'{"hookEventName":"PreToolUse",'
+                b'"toolCall":{"name":"invoke_subagent",'
+                b'"args":{"Subagents":[{"TypeName":"browser","Model":"flash",'
+                b'"Prompt":"hi \\ud800"}]}}}'
+            ),
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        assert res_lone_surrogate.returncode == 0
+        _assert_intended_deny(
+            _assert_strict_utf8_json_bytes(res_lone_surrogate.stdout),
+            "Unpaired UTF-16 surrogate",
+        )
 
 
 def test_plugin_manifest_schema_and_assets() -> None:
@@ -982,6 +1251,34 @@ def _reject_json_constant(token: str) -> object:
     """Reject non-RFC8259 JSON constants (NaN, Infinity, -Infinity) in hook stdout."""
     msg = f"Unexpected non-RFC8259 JSON constant: {token}"
     raise ValueError(msg)
+
+
+def _collect_json_strings(value: object) -> list[str]:
+    """Collect every string key and value inside a decoded JSON structure iteratively."""
+    strings: list[str] = []
+    stack: list[object] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            strings.append(current)
+        elif isinstance(current, dict):
+            mapping = cast("dict[object, object]", current)
+            for key, item in mapping.items():
+                stack.append(item)
+                stack.append(key)
+        elif isinstance(current, list):
+            stack.extend(cast("list[object]", current))
+    return strings
+
+
+def _assert_strict_utf8_json_bytes(raw: bytes) -> dict[str, object]:
+    """Decode strict UTF-8 JSON rejecting non-RFC8259 constants and unpaired UTF-16 surrogates."""
+    text = raw.decode("utf-8", errors="strict")
+    parsed: object = json.loads(text, parse_constant=_reject_json_constant)
+    for item in _collect_json_strings(parsed):
+        encoded = item.encode("utf-8", errors="strict")
+        assert encoded.decode("utf-8", errors="strict") == item
+    return _as_str_dict(parsed)
 
 
 def _assert_intended_deny(response: dict[str, object], expected_fragment: str) -> None:
