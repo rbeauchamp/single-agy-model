@@ -6,7 +6,8 @@ This script uses Python 3.9+ standard library modules exclusively and reads the
 single-source-of-truth configuration file fresh on every invocation from:
 
 - ``${XDG_CONFIG_HOME}/single-agy-model/config.json`` when ``XDG_CONFIG_HOME`` is set
-  to a non-empty absolute path (per the XDG Base Directory Specification).
+  to a non-empty, NUL-free, valid UTF-8 absolute path (per the XDG Base Directory
+  Specification; non-UTF-8 values fail closed).
 - ``~/.config/single-agy-model/config.json`` otherwise.
 
 No default model or effort is hardcoded in runtime code. If the resolved config
