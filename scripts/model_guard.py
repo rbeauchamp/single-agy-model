@@ -1316,13 +1316,7 @@ def evaluate_pre_tool_use_invoke_subagent(
 def _serialize_response(response: HookResponse) -> str:
     """Serialize a hook response as strict compact ASCII-only JSON with a trailing newline."""
     _validate_no_surrogates(response, error_cls=ValueError, context="hook response")
-    serialized = (
-        json.dumps(response, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n"
-    )
-    if _contains_surrogate(serialized):
-        msg = "Unpaired UTF-16 surrogate in serialized hook response is not permitted."
-        raise ValueError(msg)
-    return serialized
+    return json.dumps(response, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n"
 
 
 def _fail_hook(mode: HookMode, message: str) -> HookResponse:
