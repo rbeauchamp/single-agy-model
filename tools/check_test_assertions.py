@@ -1413,6 +1413,8 @@ def _compute_rng_helpers(
     base_helpers: frozenset[str],
 ) -> frozenset[str]:
     """Compute transitive closure of helper functions capturing or calling an RNG."""
+    if not live_defs or not (rng_vars or base_helpers):
+        return base_helpers
     helpers: set[str] = set(base_helpers)
     changed = True
     while changed:
