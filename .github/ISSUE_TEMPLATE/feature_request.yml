@@ -8,7 +8,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please open a feature request before investing effort in a large pull request so we can align on scope and core invariants (zero-dependency Python 3.9+ stdlib runtime, single local SSOT `config.json`, fail-closed enforcement, and portable `rules/AGENTS.md`).
+        Opening an issue before a pull request is optional (see [CONTRIBUTING.md](https://github.com/rbeauchamp/single-agy-model/blob/main/CONTRIBUTING.md)). Use this form when you want to propose an enhancement or discuss an unsettled design tradeoff before coding, aligned with the core invariants in [SPEC.md](https://github.com/rbeauchamp/single-agy-model/blob/main/SPEC.md).
 
   - type: textarea
     id: problem
