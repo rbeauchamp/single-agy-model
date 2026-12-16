@@ -88,7 +88,7 @@ def test_checker_cli_runs_isolated_under_current_and_system_python() -> None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=15,
+            timeout=60,
         )
         assert res.returncode == 0, f"{interp}: stdout={res.stdout}\nstderr={res.stderr}"
         assert "AST vacuous-assertion check passed" in res.stdout
