@@ -21,7 +21,7 @@ A reportable vulnerability in `single-agy-model` is:
 
 ## Out of Scope (Trusted Computing Base)
 
-The boundaries documented in [SPEC.md](SPEC.md#trusted-computing-base--boundaries) are outside this security policy unless the plugin's own contract changes:
+The boundaries documented in [INTENT.md](INTENT.md#trusted-computing-base--boundaries) are outside this security policy unless the plugin's own contract changes:
 
 - **Remote Agents:** Sessions executed via `--remote-agent` where the plugin and its config file are not installed in the remote environment.
 - **External CLIs and network tools:** Commands invoked via terminal tools (such as external model CLIs or direct API requests) outside Antigravity lifecycle hooks; restrict those via Antigravity's Deny permission rules.

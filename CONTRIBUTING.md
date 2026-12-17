@@ -1,6 +1,6 @@
 # Contributing to `single-agy-model`
 
-This file is the repository-local contributor and coding-agent guide for `rbeauchamp/single-agy-model`. Read [README.md](README.md) for the plain-English overview and one-step installation, [SPEC.md](SPEC.md) for hook architecture, schema rules, and Trusted Computing Base boundaries, [GOVERNANCE.md](GOVERNANCE.md) for peer review, escalation boundaries, and release protection, [SUPPORT.md](SUPPORT.md) for usage help, and follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) in all interactions. Contributions are submitted under the [MIT License](LICENSE).
+This file is the repository-local contributor and coding-agent guide for `rbeauchamp/single-agy-model`. Read [README.md](README.md) for the plain-English overview and one-step installation, [INTENT.md](INTENT.md) for project intent, strict enforcement tradeoffs, Trusted Computing Base boundaries, and Radical Simplicity, [SPEC.md](SPEC.md) for hook architecture, security and parser invariants, schema rules, and native `/swarm` worker setup, [GOVERNANCE.md](GOVERNANCE.md) for peer review, escalation boundaries, and release protection, [SUPPORT.md](SUPPORT.md) for usage help, and follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) in all interactions. Contributions are submitted under the [MIT License](LICENSE).
 
 Report security vulnerabilities or guard bypasses privately through [SECURITY.md](SECURITY.md) (`https://github.com/rbeauchamp/single-agy-model/security/advisories/new`). Never disclose unpatched security issues in public issues, pull requests, or docs.
 
@@ -32,7 +32,8 @@ AI coding tools and agents are welcome when used responsibly, subject to strict 
 | `scripts/default_config.json` | Single bundled initial seed (`{"model": "gemini-4-neon", "effort": "xhigh"}`) strictly validated on first-run bootstrap. |
 | `rules/AGENTS.md` | Always-on plugin rule (plain Markdown, no YAML frontmatter). |
 | `assets/logo.svg` | Square high-contrast plugin icon (`viewBox >= 128x128`). |
-| `SPEC.md` | Technical SSOT covering hook protocols, security and parser invariants, configuration schema, secondary management commands, strict consequences, Trusted Computing Base boundaries, and native `/swarm` worker setup. |
+| `INTENT.md` | Project intent SSOT covering strict enforcement tradeoffs, Trusted Computing Base boundaries, and the standing Radical Simplicity invariant. |
+| `SPEC.md` | Technical SSOT covering hook protocols, security and parser invariants, configuration schema, secondary installation and management commands, and native `/swarm` worker setup. |
 | `pyproject.toml` & `Makefile` | Strict `ruff` (`ALL`), `mypy --strict`, `basedpyright` (`strict`), AST test-assertion guard, `pytest`, `shellcheck`, and `agy plugin validate --strict`. |
 | `requirements/` | Hash-pinned development dependencies (`dev-test.txt` and `dev-lint.txt` for Python 3.10+ `pytest`/linters/type checkers, plus frozen `py39/dev-test.lock` for Python 3.9 CI `pytest`) installed via `pip --require-hashes`. |
 | `tools/check_test_assertions.py` | Zero-dependency Python 3.9+ stdlib static AST vacuous-assertion guard scanning `tests/*.py` during `make check` and CI (`0755`, excluded from release plugin archives). |
@@ -41,7 +42,7 @@ AI coding tools and agents are welcome when used responsibly, subject to strict 
 
 ## Core Plugin & Security Invariants
 
-Preserve every runtime, filesystem, and parser invariant documented in [SPEC.md](SPEC.md#security--parser-invariants), along with these packaging and contributor invariants:
+Preserve the project intent, boundaries, and Radical Simplicity invariant in [INTENT.md](INTENT.md) and every runtime, filesystem, and parser invariant documented in [SPEC.md](SPEC.md#security--parser-invariants), along with these packaging and contributor invariants:
 
 - **Python 3.9+ stdlib-only guard:** `scripts/model_guard.py` stays mode `0755`, imports only Python 3.9 standard-library modules, and runs cleanly under `/usr/bin/python3 -I`.
 - **Single repo seed, zero hardcoded runtime defaults:** Keep the initial seed exclusively in `scripts/default_config.json` (validated through the strict config parser) and never embed default model or effort strings in `scripts/model_guard.py`, `hooks.json`, `plugin.json`, or `rules/AGENTS.md` (enforced by `tests/test_hooks_contract.py`).
@@ -79,7 +80,8 @@ To prevent prose duplication and drift across releases, each documentation file 
 | File | Authoritative Scope (SSOT) |
 | :--- | :--- |
 | [README.md](README.md) | Plain-English landing overview, 1-step Antigravity plugin install/update, default live config usage, and outbound links |
-| [SPEC.md](SPEC.md) | Normative hook protocol, security and parser invariants, configuration schema, secondary install/management commands, strict consequences, Trusted Computing Base boundaries, and native `/swarm` worker setup |
+| [INTENT.md](INTENT.md) | Project intent, strict enforcement tradeoffs, Trusted Computing Base boundaries, and standing Radical Simplicity invariant |
+| [SPEC.md](SPEC.md) | Normative hook protocol, security and parser invariants, configuration schema, secondary install/management commands, and native `/swarm` worker setup |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contributor and coding-agent guide, repository layout, packaging invariants, local verification, PR/release procedure, and this ownership map |
 | [GOVERNANCE.md](GOVERNANCE.md) | Shared peer-review model, human-owner escalation boundaries, branch protection, and signed release rules |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community standards, acceptable behavior, conduct reporting, and enforcement guidelines |
