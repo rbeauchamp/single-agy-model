@@ -8,7 +8,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Opening an issue before a pull request is optional (see [CONTRIBUTING.md](https://github.com/rbeauchamp/single-agy-model/blob/main/CONTRIBUTING.md)). Use this form when you want to propose an enhancement or discuss an unsettled design tradeoff before coding, aligned with the core invariants in [SPEC.md](https://github.com/rbeauchamp/single-agy-model/blob/main/SPEC.md).
+        Opening an issue before a pull request is optional (see [CONTRIBUTING.md](https://github.com/rbeauchamp/single-agy-model/blob/main/CONTRIBUTING.md)). Use this form when you want to propose an enhancement or discuss an unsettled design tradeoff before coding, aligned with the project intent and core invariants in [INTENT.md](https://github.com/rbeauchamp/single-agy-model/blob/main/INTENT.md) and [SPEC.md](https://github.com/rbeauchamp/single-agy-model/blob/main/SPEC.md).
 
   - type: textarea
     id: problem
@@ -49,5 +49,5 @@ body:
       options:
         - label: I searched existing issues to avoid duplicates.
           required: true
-        - label: I read README.md, SPEC.md, and CONTRIBUTING.md.
+        - label: I read README.md, INTENT.md, SPEC.md, and CONTRIBUTING.md.
           required: true

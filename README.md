@@ -6,7 +6,7 @@ An Antigravity plugin that stops your sessions, helper agents, and swarm delegat
 
 ## Overview
 
-Once installed, the plugin checks every local Antigravity session against one small local configuration file. Turns that match your chosen model and reasoning effort run normally with zero extra noise; anything else stops immediately before inference begins (see the [full specification](SPEC.md) for hook protocols, configuration rules, and trust boundaries):
+Once installed, the plugin checks every local Antigravity session against one small local configuration file. Turns that match your chosen model and reasoning effort run normally with zero extra noise; anything else stops immediately before inference begins (see [INTENT.md](INTENT.md) for enforcement tradeoffs and trust boundaries, and [SPEC.md](SPEC.md) for hook protocols and configuration rules):
 
 - **Blocks mismatches before inference:** Stops wrong models, lower reasoning efforts, and mixed orchestrator models before any tokens are used, and refuses to guess if your configuration file is damaged.
 - **Keeps helper agents aligned:** Automatically steers built-in helpers—including the browser helper—to inherit your chosen model instead of falling back to a smaller tier, and stops delegations from picking another model.
@@ -43,11 +43,12 @@ cat <<'EOF' > ~/.config/single-agy-model/config.json
 EOF
 ```
 
-- **Pause without uninstalling:** Run `agy plugin disable single-agy-model` to pause enforcement temporarily (deleting `config.json` re-seeds the default on the next turn; see [SPEC.md](SPEC.md#strict-consequences--auto-bootstrap-tradeoff)).
+- **Pause without uninstalling:** Run `agy plugin disable single-agy-model` to pause enforcement temporarily (deleting `config.json` re-seeds the default on the next turn; see [INTENT.md](INTENT.md#strict-consequences--auto-bootstrap-tradeoff)).
 
 ## Learn More & License
 
-- Full specification, hook protocol, schema rules, management commands, native `/swarm` worker setup, and Trusted Computing Base: [SPEC.md](SPEC.md)
+- Project intent, strict enforcement tradeoffs, Trusted Computing Base boundaries, and Radical Simplicity: [INTENT.md](INTENT.md)
+- Full technical specification, hook protocol, security and parser invariants, schema rules, management commands, and native `/swarm` worker setup: [SPEC.md](SPEC.md)
 - Contributing, repository layout, local verification, releases, and documentation ownership: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Support & troubleshooting: [SUPPORT.md](SUPPORT.md) · Release history: [CHANGELOG.md](CHANGELOG.md)
 - Security, governance & conduct: [SECURITY.md](SECURITY.md) · [GOVERNANCE.md](GOVERNANCE.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)

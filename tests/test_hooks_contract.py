@@ -31,6 +31,7 @@ DEFAULT_CONFIG_PATH = REPO_ROOT / "scripts" / "default_config.json"
 LOGO_SVG_PATH = REPO_ROOT / "assets" / "logo.svg"
 RULES_AGENTS_PATH = REPO_ROOT / "rules" / "AGENTS.md"
 README_PATH = REPO_ROOT / "README.md"
+INTENT_PATH = REPO_ROOT / "INTENT.md"
 SPEC_PATH = REPO_ROOT / "SPEC.md"
 RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 
@@ -1212,6 +1213,7 @@ def test_no_hardcoded_local_paths_in_repo() -> None:
         HOOKS_JSON_PATH,
         GUARD_SCRIPT_PATH,
         README_PATH,
+        INTENT_PATH,
         SPEC_PATH,
         REPO_ROOT / "CONTRIBUTING.md",
         REPO_ROOT / "SECURITY.md",
@@ -1937,14 +1939,13 @@ def _init_disposable_release_git_repo(
 
 
 def test_release_archive_packages_spec_and_readme_links(tmp_path: Path) -> None:
-    """Release workflow archives SPEC.md, all distributable doc links, and matches E2E staging."""
+    """Release workflow archives INTENT.md, SPEC.md, distributable doc links, and E2E staging."""
     git_bin = shutil.which("git")
     assert git_bin is not None
     all_tracked = _git_ls_tracked_paths(REPO_ROOT)
 
     readme_targets = _extract_relative_markdown_targets(README_PATH)
-    assert "SPEC.md" in readme_targets
-    assert "LICENSE" in readme_targets
+    assert {"INTENT.md", "SPEC.md", "LICENSE"} <= readme_targets
     for target in sorted(readme_targets):
         assert target in all_tracked, f"README.md link target {target!r} is not tracked in git"
         target_path = REPO_ROOT / target
@@ -1952,9 +1953,17 @@ def test_release_archive_packages_spec_and_readme_links(tmp_path: Path) -> None:
         assert not target_path.is_symlink()
 
     spec_targets = _extract_relative_markdown_targets(SPEC_PATH)
-    assert {"README.md", "hooks.json", "scripts/model_guard.py", "rules/AGENTS.md"} <= spec_targets
+    assert {
+        "INTENT.md",
+        "README.md",
+        "hooks.json",
+        "scripts/model_guard.py",
+        "rules/AGENTS.md",
+    } <= spec_targets
+    intent_targets = _extract_relative_markdown_targets(INTENT_PATH)
+    assert {"README.md", "SPEC.md"} <= intent_targets
     expected_readme_dist = readme_targets - REPO_ONLY_COMMUNITY_DOCS
-    assert "SPEC.md" in expected_readme_dist
+    assert {"INTENT.md", "SPEC.md"} <= expected_readme_dist
 
     packager_script = _extract_release_archive_packager()
     tag = "v1.2.3"
@@ -2007,12 +2016,12 @@ def test_release_archive_packages_spec_and_readme_links(tmp_path: Path) -> None:
         REPO_ROOT,
         (*DISTRIBUTABLE_FILES, *DISTRIBUTABLE_DIRS),
     )
-    assert "SPEC.md" in DISTRIBUTABLE_FILES
-    assert set(archived_files.keys()) == expected_e2e_payload
-    assert "SPEC.md" in archived_files
-    assert expected_readme_dist <= set(archived_files.keys())
-    assert spec_targets <= set(archived_files.keys())
-    assert REPO_ONLY_COMMUNITY_DOCS.isdisjoint(archived_files.keys())
+    assert {"INTENT.md", "SPEC.md"} <= set(DISTRIBUTABLE_FILES)
+    archived_keys = set(archived_files.keys())
+    assert archived_keys == expected_e2e_payload
+    assert {"INTENT.md", "SPEC.md"} <= archived_keys
+    assert (expected_readme_dist | intent_targets | spec_targets) <= archived_keys
+    assert REPO_ONLY_COMMUNITY_DOCS.isdisjoint(archived_keys)
 
     for rel_path, (mode, content) in archived_files.items():
         expected_mode = 0o755 if rel_path == "scripts/model_guard.py" else 0o644
@@ -2021,7 +2030,7 @@ def test_release_archive_packages_spec_and_readme_links(tmp_path: Path) -> None:
 
 
 def test_release_archive_packager_rejects_missing_or_symlinked_spec(tmp_path: Path) -> None:
-    """Extracted release.yml packager fails closed when SPEC.md is missing or symlinked."""
+    """Extracted release.yml packager fails closed when INTENT.md or SPEC.md is missing/symlink."""
     packager_script = _extract_release_archive_packager()
     git_env = _isolated_git_env(tmp_path / "git-home")
     tag = "v1.2.3"
@@ -2043,47 +2052,50 @@ def test_release_archive_packager_rejects_missing_or_symlinked_spec(tmp_path: Pa
         prefix=prefix,
         expected_mtime=DISPOSABLE_COMMIT_EPOCH,
     )
+    assert "INTENT.md" in valid_files
     assert "SPEC.md" in valid_files
     assert REPO_ONLY_COMMUNITY_DOCS.isdisjoint(valid_files.keys())
     assert "pyproject.toml" not in valid_files
     assert "tools/check_test_assertions.py" not in valid_files
 
-    missing_repo = tmp_path / "missing-spec-repo"
-    _init_disposable_release_git_repo(
-        missing_repo,
-        git_env=git_env,
-        omit=frozenset({"SPEC.md"}),
-    )
-    missing_dist = tmp_path / "missing-spec-dist"
-    missing_res = _run_release_archive_packager(
-        packager_script,
-        cwd=missing_repo,
-        dist_dir=missing_dist,
-        tag=tag,
-        env=git_env,
-    )
-    assert missing_res.returncode != 0
-    assert "Traceback" not in missing_res.stderr
-    assert "Missing required distributable file" in missing_res.stderr
-    assert "SPEC.md" in missing_res.stderr
-    assert not (missing_dist / f"{prefix}.tar.gz").exists()
+    for required_doc in ("INTENT.md", "SPEC.md"):
+        slug = required_doc.lower().replace(".", "-")
+        missing_repo = tmp_path / f"missing-{slug}-repo"
+        _init_disposable_release_git_repo(
+            missing_repo,
+            git_env=git_env,
+            omit=frozenset({required_doc}),
+        )
+        missing_dist = tmp_path / f"missing-{slug}-dist"
+        missing_res = _run_release_archive_packager(
+            packager_script,
+            cwd=missing_repo,
+            dist_dir=missing_dist,
+            tag=tag,
+            env=git_env,
+        )
+        assert missing_res.returncode != 0
+        assert "Traceback" not in missing_res.stderr
+        assert "Missing required distributable file" in missing_res.stderr
+        assert required_doc in missing_res.stderr
+        assert not (missing_dist / f"{prefix}.tar.gz").exists()
 
-    symlink_repo = tmp_path / "symlink-spec-repo"
-    _init_disposable_release_git_repo(
-        symlink_repo,
-        git_env=git_env,
-        symlink_entries={"SPEC.md": "README.md"},
-    )
-    symlink_dist = tmp_path / "symlink-spec-dist"
-    symlink_res = _run_release_archive_packager(
-        packager_script,
-        cwd=symlink_repo,
-        dist_dir=symlink_dist,
-        tag=tag,
-        env=git_env,
-    )
-    assert symlink_res.returncode != 0
-    assert "Traceback" not in symlink_res.stderr
-    assert "SPEC.md" in symlink_res.stderr
-    assert "not a regular file" in symlink_res.stderr
-    assert not (symlink_dist / "SHA256SUMS.txt").exists()
+        symlink_repo = tmp_path / f"symlink-{slug}-repo"
+        _init_disposable_release_git_repo(
+            symlink_repo,
+            git_env=git_env,
+            symlink_entries={required_doc: "README.md"},
+        )
+        symlink_dist = tmp_path / f"symlink-{slug}-dist"
+        symlink_res = _run_release_archive_packager(
+            packager_script,
+            cwd=symlink_repo,
+            dist_dir=symlink_dist,
+            tag=tag,
+            env=git_env,
+        )
+        assert symlink_res.returncode != 0
+        assert "Traceback" not in symlink_res.stderr
+        assert required_doc in symlink_res.stderr
+        assert "not a regular file" in symlink_res.stderr
+        assert not (symlink_dist / "SHA256SUMS.txt").exists()

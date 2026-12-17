@@ -1,6 +1,6 @@
 # Single AGY Model Specification
 
-This specification is the technical single source of truth for `single-agy-model`: hook protocols, security and parser invariants, configuration schema, secondary installation and management commands, strict enforcement tradeoffs, Trusted Computing Base boundaries, and native `/swarm` worker setup. For a plain-English overview and one-step installation, see [README.md](README.md#overview).
+This specification is the technical single source of truth for `single-agy-model`: hook protocols, security and parser invariants, configuration schema, secondary installation and management commands, and native `/swarm` worker setup. For project intent, strict enforcement tradeoffs, Trusted Computing Base boundaries, and Radical Simplicity, see [INTENT.md](INTENT.md). For a plain-English overview and one-step installation, see [README.md](README.md#overview).
 
 ## How It Works
 
@@ -72,26 +72,6 @@ agy plugin uninstall single-agy-model
 ```
 
 Your `~/.config/single-agy-model/config.json` lives outside the plugin directory and is preserved across uninstalls and updates. If you installed manually by copying into `~/.gemini/config/plugins/single-agy-model/`, remove the old directory before copying a newer version so obsolete files do not linger. You can also toggle or uninstall the plugin in the Antigravity App under **Customizations > Installed**.
-
-## Strict Consequences & Auto-Bootstrap Tradeoff
-
-Enabling this plugin intentionally blocks every model invocation that does not match your configured slug:
-
-- **Deleting `config.json` re-seeds the initial default:** If you delete `~/.config/single-agy-model/config.json`, the next hook invocation automatically recreates it from `scripts/default_config.json` (`{"model": "gemini-4-neon", "effort": "xhigh"}`). To temporarily pause enforcement without uninstalling, run `agy plugin disable single-agy-model` instead of deleting the config file.
-- **Invalid, broken, or unwritable configs still fail closed without overwriting:** An existing malformed JSON file, broken symlink, symlinked `single-agy-model` directory (when `config.json` is absent), non-regular file (directory or FIFO), oversized file (`>64 KiB`), invalid `HOME`, non-UTF-8 `XDG_CONFIG_HOME`, or read-only config directory is **never overwritten** and terminates every turn before inference.
-- **Orchestrator models are blocked:** Orchestrator selections (such as `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`, and `gemini-pro-orchestrator-argon`) resolve at runtime to separate underlying planner and executor models (for example `gemini-4-neon-high` and `gemini-4-hydrogen-*`), so they cannot satisfy a single-model lock and are terminated before inference.
-- **Subagents & `/browser`:** Calls to `invoke_subagent`—including the `browser` subagent, which defaults to `Model: "flash"`—are automatically coerced to `Model: "inherit"` by the `PreToolUse` (`^invoke_subagent$`) hook so subagents run on your locked model instead of hitting a `PreInvocation` block. Any built-in or custom subagent or surface that still ignores `Model: "inherit"` and invokes another model tier is terminated before inference by `PreInvocation`. Configure custom subagents to inherit the parent model (`inherit`) and omit `model` (or pass the exact derived slug, not a display name) in `/swarm`.
-- **Native `/swarm` workers:** On Antigravity `1.5.20`, native `/swarm` worker conversations do not load plugin bundles (neither plugin hooks nor `rules/AGENTS.md`), even though coordinator `PreToolUse` (`^swarm$`) still gates coordinator-initiated `swarm{action:"add"}` and `swarm{action:"model"}` calls. Standalone workspace `.agents/hooks.json` hooks **do** fire and enforce inside `/swarm` workers; see [Native `/swarm` Workers](#native-swarm-workers) below if you use `/swarm`.
-- **CLI & App default model:** Set your saved CLI model via `/model` (or pass `--model <slug>`, e.g., `agy --model gemini-4-neon-xhigh`) and select the matching model in the Antigravity App model picker so default turns match your lock.
-
-## Trusted Computing Base & Boundaries
-
-This plugin enforces model selection inside local Antigravity CLI, Antigravity App, and IDE sessions where it is installed and enabled:
-
-- **Native `/swarm` worker plugin omission (Antigravity host boundary):** Verified on Antigravity `1.5.20`, native `/swarm` worker conversations omit plugin bundles (both global `~/.gemini/config/plugins/*` and workspace `.agents/plugins/*`—zero plugin hooks, rules, or skills load in workers), whereas `invoke_subagent` subagents and top-level/coordinator sessions do load plugin hooks. Standalone workspace `.agents/hooks.json` hooks **do** fire and enforce inside `/swarm` workers; configure the workaround in [Native `/swarm` Workers](#native-swarm-workers) when hard worker-side enforcement is required.
-- **Remote Agents:** Sessions executed via `--remote-agent` run in a remote environment and are not governed unless both the plugin and its config file exist in that remote environment.
-- **External CLIs and network tools:** Antigravity lifecycle hooks govern Antigravity's own model invocations and `swarm` calls, not external binaries launched via terminal commands (such as `claude`, `codex`, or direct API `curl` requests). To also prevent the agent from invoking external model CLIs through terminal tools, add a deny permission rule such as `command(claude)` to your Antigravity **Deny** permission list in settings.
-- **Local workstation control:** Anyone (or any local process) with write access to `~/.config/single-agy-model/config.json`, `~/.gemini/config/plugins/`, or `~/.gemini/config/config.json` can change the lock or disable the plugin.
 
 ### Native `/swarm` Workers
 

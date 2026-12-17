@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DISTRIBUTABLE_FILES = ("plugin.json", "hooks.json", "README.md", "SPEC.md", "LICENSE")
+DISTRIBUTABLE_FILES = ("plugin.json", "hooks.json", "README.md", "INTENT.md", "SPEC.md", "LICENSE")
 DISTRIBUTABLE_DIRS = ("assets", "rules", "scripts")
 
 pytestmark = [
