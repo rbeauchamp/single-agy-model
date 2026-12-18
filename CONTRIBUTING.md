@@ -1,6 +1,6 @@
 # Contributing to `single-agy-model`
 
-This file is the repository-local contributor and coding-agent guide for `rbeauchamp/single-agy-model`. Read [README.md](README.md) for the plain-English overview and one-step installation, [INTENT.md](INTENT.md) for project intent, strict enforcement tradeoffs, Trusted Computing Base boundaries, and Radical Simplicity, [SPEC.md](SPEC.md) for hook architecture, security and parser invariants, schema rules, and native `/swarm` worker setup, [GOVERNANCE.md](GOVERNANCE.md) for peer review, escalation boundaries, and release protection, [SUPPORT.md](SUPPORT.md) for usage help, and follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) in all interactions. Contributions are submitted under the [MIT License](LICENSE).
+This file is the repository-local contributor and coding-agent guide for `rbeauchamp/single-agy-model`. Read [README.md](README.md) for the plain-English overview and one-step installation, [INTENT.md](INTENT.md) for project intent, strict enforcement tradeoffs, Trusted Computing Base boundaries, and Radical Simplicity, [SPEC.md](SPEC.md) for hook architecture, runtime, packaging, security, and parser invariants, schema rules, and native `/swarm` worker setup, [GOVERNANCE.md](GOVERNANCE.md) for peer review, escalation boundaries, and release protection, [SUPPORT.md](SUPPORT.md) for usage help, and follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) in all interactions. Contributions are submitted under the [MIT License](LICENSE).
 
 Report security vulnerabilities or guard bypasses privately through [SECURITY.md](SECURITY.md) (`https://github.com/rbeauchamp/single-agy-model/security/advisories/new`). Never disclose unpatched security issues in public issues, pull requests, or docs.
 
@@ -33,7 +33,7 @@ AI coding tools and agents are welcome when used responsibly, subject to strict 
 | `rules/AGENTS.md` | Always-on plugin rule (plain Markdown, no YAML frontmatter). |
 | `assets/logo.svg` | Square high-contrast plugin icon (`viewBox >= 128x128`). |
 | `INTENT.md` | Project intent SSOT covering strict enforcement tradeoffs, Trusted Computing Base boundaries, and the standing Radical Simplicity invariant. |
-| `SPEC.md` | Technical SSOT covering hook protocols, security and parser invariants, configuration schema, secondary installation and management commands, and native `/swarm` worker setup. |
+| `SPEC.md` | Technical SSOT covering hook protocols, runtime, packaging, security, and parser invariants, configuration schema, secondary installation and management commands, and native `/swarm` worker setup. |
 | `pyproject.toml` & `Makefile` | Strict `ruff` (`ALL`), `mypy --strict`, `basedpyright` (`strict`), AST test-assertion guard, `pytest`, `shellcheck`, and `agy plugin validate --strict`. |
 | `requirements/` | Hash-pinned development dependencies (`dev-test.txt` and `dev-lint.txt` for Python 3.10+ `pytest`/linters/type checkers, plus frozen `py39/dev-test.lock` for Python 3.9 CI `pytest`) installed via `pip --require-hashes`. |
 | `tools/check_test_assertions.py` | Zero-dependency Python 3.9+ stdlib static AST vacuous-assertion guard scanning `tests/*.py` during `make check` and CI (`0755`, excluded from release plugin archives). |
@@ -42,12 +42,10 @@ AI coding tools and agents are welcome when used responsibly, subject to strict 
 
 ## Core Plugin & Security Invariants
 
-Preserve the project intent, boundaries, and Radical Simplicity invariant in [INTENT.md](INTENT.md) and every runtime, filesystem, and parser invariant documented in [SPEC.md](SPEC.md#security--parser-invariants), along with these packaging and contributor invariants:
+Preserve the project intent, boundaries, and Radical Simplicity invariant in [INTENT.md](INTENT.md) and every architectural, runtime, packaging, filesystem, and parser invariant in [SPEC.md](SPEC.md#runtime--packaging-invariants) and [SPEC.md](SPEC.md#security--parser-invariants) (enforced by `tests/test_hooks_contract.py` and `tests/test_model_guard.py`). In addition, follow these contributor and release-process rules:
 
-- **Python 3.9+ stdlib-only guard:** `scripts/model_guard.py` stays mode `0755`, imports only Python 3.9 standard-library modules, and runs cleanly under `/usr/bin/python3 -I`.
-- **Single repo seed, zero hardcoded runtime defaults:** Keep the initial seed exclusively in `scripts/default_config.json` (validated through the strict config parser) and never embed default model or effort strings in `scripts/model_guard.py`, `hooks.json`, `plugin.json`, or `rules/AGENTS.md` (enforced by `tests/test_hooks_contract.py`).
-- **Native root-plugin hook layout:** Keep `hooks.json` at the plugin root using relative `./scripts/model_guard.py` (never `${PLUGIN_ROOT}`) and preserve the POSIX `sh` `|| printf` fail-closed fallback (non-zero hook exits fail open in Antigravity).
-- **Manifest and portable-path hygiene:** Keep `"version"` identical in `plugin.json`, `pyproject.toml`, and `README.md`'s static release badge (bumping all three together only in the release-prep PR right before tagging, never pre-bumping in ordinary feature or fix PRs), restrict `plugin.json` to supported Antigravity schema keys, and keep all tracked files free of hardcoded user home directory paths, private identifiers, and secrets.
+- **Lockstep version parity:** Keep `"version"` identical in `plugin.json`, `pyproject.toml`, and `README.md`'s static release badge, bumping all three together only in the dedicated release-prep PR right before tagging (never pre-bumping in ordinary feature or fix PRs).
+- **Portable-path and secret hygiene:** Keep all tracked files free of hardcoded user home directory paths, private identifiers, and secrets (enforced by `tests/test_hooks_contract.py`).
 - **Host isolation during development:** Never edit `~/.gemini/config/plugins/single-agy-model/` directly as a substitute for repository work, and never read or mutate `~/.config/single-agy-model/config.json` in tests or repo scripts; use disposable temporary directories and `XDG_CONFIG_HOME`.
 
 ## Local Verification
@@ -81,11 +79,11 @@ To prevent prose duplication and drift across releases, each documentation file 
 | :--- | :--- |
 | [README.md](README.md) | Plain-English landing overview, 1-step Antigravity plugin install/update, default live config usage, and outbound links |
 | [INTENT.md](INTENT.md) | Project intent, strict enforcement tradeoffs, Trusted Computing Base boundaries, and standing Radical Simplicity invariant |
-| [SPEC.md](SPEC.md) | Normative hook protocol, security and parser invariants, configuration schema, secondary install/management commands, and native `/swarm` worker setup |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Contributor and coding-agent guide, repository layout, packaging invariants, local verification, PR/release procedure, and this ownership map |
+| [SPEC.md](SPEC.md) | Normative hook protocol, runtime, packaging, security, and parser invariants, configuration schema, secondary install/management commands, and native `/swarm` worker setup |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Contributor and coding-agent guide, repository layout, contributor and release-process invariants, local verification, PR/release procedure, and this ownership map |
 | [GOVERNANCE.md](GOVERNANCE.md) | Shared peer-review model, human-owner escalation boundaries, branch protection, and signed release rules |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community standards, acceptable behavior, conduct reporting, and enforcement guidelines |
-| [SECURITY.md](SECURITY.md) | Vulnerability reporting, supported versions, security scope vs. out-of-scope boundaries, disclosure targets, and local release verification |
+| [SECURITY.md](SECURITY.md) | Vulnerability reporting, supported versions, security scope and out-of-scope reporting rules, disclosure targets, and local release verification |
 | [SUPPORT.md](SUPPORT.md) | Troubleshooting entrypoints, issue-filing guidance, upstream Antigravity boundaries, and best-effort support expectations |
 | [rules/AGENTS.md](rules/AGENTS.md) | Compact always-loaded portable workspace agent policy (plain Markdown, zero YAML frontmatter, zero hardcoded defaults) |
 | [CHANGELOG.md](CHANGELOG.md) | Chronological release history and unreleased change log |

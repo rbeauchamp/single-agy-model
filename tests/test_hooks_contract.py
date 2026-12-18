@@ -1577,7 +1577,7 @@ def _render_fixture_readme(release_badge: str | None) -> str:
         [
             (
                 "[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)]"
-                "(#invariants-to-preserve-when-enhancing)"
+                "(CONTRIBUTING.md#core-plugin--security-invariants)"
             ),
             "[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)",
         ]

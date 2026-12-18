@@ -1,6 +1,6 @@
 # Single AGY Model Specification
 
-This specification is the technical single source of truth for `single-agy-model`: hook protocols, security and parser invariants, configuration schema, secondary installation and management commands, and native `/swarm` worker setup. For project intent, strict enforcement tradeoffs, Trusted Computing Base boundaries, and Radical Simplicity, see [INTENT.md](INTENT.md). For a plain-English overview and one-step installation, see [README.md](README.md#overview).
+This specification is the technical single source of truth for `single-agy-model`: hook protocols, runtime and packaging invariants, security and parser invariants, configuration schema, secondary installation and management commands, and native `/swarm` worker setup. For project intent, strict enforcement tradeoffs, Trusted Computing Base boundaries, and Radical Simplicity, see [INTENT.md](INTENT.md). For a plain-English overview and one-step installation, see [README.md](README.md#overview).
 
 ## How It Works
 
@@ -12,6 +12,14 @@ The plugin ships fail-closed lifecycle hooks in [`hooks.json`](hooks.json) backe
 - **`PreToolUse` hook (matcher `^swarm$`):** Runs the same auto-bootstrap-then-load path first, verifies `toolCall.name == "swarm"`, and allows (`{"decision":"allow"}`) only when `toolCall.args.model` is omitted/`null`, `""` (inherits the coordinator's model), or strictly equal to the derived `allowed_slug`. Display names, whitespace-only strings, non-strings, wrong casing, non-canonical `model` argument keys (such as `Model`), unexpected tools, and all other models are denied with `{"decision":"deny","reason":"..."}`.
 - **`PreToolUse` hook (matcher `^invoke_subagent$`):** Runs the same auto-bootstrap-then-load path first, verifies `toolCall.name == "invoke_subagent"`, and ensures subagents—including the built-in `browser` subagent, whose default prompt passes `Model: "flash"`—inherit the locked parent model. Calls already passing `Model: "inherit"` return `{"decision":"allow"}`; calls omitting `Model` or passing an alternate tier (`"flash"`, `"flash_lite"`, `"pro"`) are transparently coerced via `{"decision":"allow","overwrite":{"Model":"inherit"}}` (handling single-call top-level `Model` args, batched `Subagents` arrays, and empty-`Subagents` or mixed payloads). Non-string, wrong-cased, or unrecognized `Model` values, non-canonical `Model` or `Subagents` argument keys, malformed payloads, and invalid configs fail closed with `{"decision":"deny","reason":"..."}`.
 - **Fail-closed shell wrapper:** Each hook prefers `/usr/bin/python3 -I` (compatible with minimal macOS Dock `PATH`) with fallback to `python3 -I`, wrapped with `|| printf '%s\n' '<fail-closed JSON>'` so interpreter crashes or missing binaries still fail closed with exit code `0`.
+
+### Runtime & Packaging Invariants
+
+The plugin's runtime and root-plugin packaging contract enforces the following architectural invariants:
+
+- **Python 3.9+ stdlib-only guard:** [`scripts/model_guard.py`](scripts/model_guard.py) stays mode `0755`, imports only Python 3.9 standard-library modules, and runs cleanly under `/usr/bin/python3 -I`.
+- **Single bundled seed, zero hardcoded runtime defaults:** The initial seed lives exclusively in [`scripts/default_config.json`](scripts/default_config.json) (validated through the strict config parser); default model or effort strings are never embedded in `scripts/model_guard.py`, `hooks.json`, `plugin.json`, or `rules/AGENTS.md`.
+- **Native root-plugin layout & fail-closed hook fallback:** [`hooks.json`](hooks.json) lives at the plugin root using relative `./scripts/model_guard.py` (never `${PLUGIN_ROOT}`) and preserves the POSIX `sh` `|| printf` fail-closed fallback (non-zero hook exits fail open in Antigravity); [`plugin.json`](plugin.json) uses only supported Antigravity manifest schema keys.
 
 ### Security & Parser Invariants
 
@@ -75,7 +83,7 @@ Your `~/.config/single-agy-model/config.json` lives outside the plugin directory
 
 ### Native `/swarm` Workers
 
-Because Antigravity (`1.5.20`) omits plugin bundles inside native `/swarm` worker conversations, a worker that receives a host `[quota]` prompt and calls `swarm{action:"model"}` will bypass plugin-bundled hooks unless standalone workspace hooks are configured.
+Native `/swarm` worker conversations omit plugin bundles (both global `~/.gemini/config/plugins/*` and workspace `.agents/plugins/*`—zero plugin hooks, rules, or skills load inside workers; empirically verified on Antigravity `1.5.20`), whereas top-level/coordinator sessions and `invoke_subagent` subagents do load plugin bundles. Coordinator `PreToolUse` (`^swarm$`) still gates coordinator-initiated `swarm{action:"add"}` and `swarm{action:"model"}` calls, but a worker that receives a host `[quota]` prompt and calls `swarm{action:"model"}` will bypass plugin-bundled hooks unless standalone workspace hooks are configured.
 
 Standalone workspace `.agents/hooks.json` hooks **do** load, fire, and enforce `SessionStart`, `PreInvocation`, and `PreToolUse` (`^swarm$` and `^invoke_subagent$`) inside native `/swarm` workers with the exact same hook payload schema as top-level sessions. (Antigravity also documents global standalone `~/.gemini/config/hooks.json`, though only workspace `.agents/hooks.json` has been empirically verified inside native `/swarm` workers.)
 
