@@ -21,12 +21,11 @@ A reportable vulnerability in `single-agy-model` is:
 
 ## Out of Scope (Trusted Computing Base)
 
-The boundaries documented in [INTENT.md](INTENT.md#trusted-computing-base--boundaries) are outside this security policy unless the plugin's own contract changes:
+The Trusted Computing Base boundaries defined in [INTENT.md](INTENT.md#trusted-computing-base--boundaries) are outside this security policy:
 
-- **Remote Agents:** Sessions executed via `--remote-agent` where the plugin and its config file are not installed in the remote environment.
-- **External CLIs and network tools:** Commands invoked via terminal tools (such as external model CLIs or direct API requests) outside Antigravity lifecycle hooks; restrict those via Antigravity's Deny permission rules.
-- **Local workstation compromise:** Any local user or process with write access to `~/.config/single-agy-model/config.json`, `~/.gemini/config/plugins/`, or `~/.gemini/config/config.json`.
-- **Host hook dispatch:** Antigravity host runtime surfaces that do not invoke lifecycle hooks or omit plugin bundles—including native `/swarm` worker conversations on Antigravity `1.5.20`, where Antigravity omits plugin-bundled hooks while still firing standalone workspace `.agents/hooks.json` hooks (see [SPEC.md](SPEC.md#native-swarm-workers) for the standalone workaround)—unless triggered by a defect in this plugin's manifest, hook matchers, or guard script.
+- **Out-of-scope boundary reports:** Reports that rely solely on conditions outside the documented Trusted Computing Base are closed as out of scope unless the plugin's own contract changes.
+- **Upstream Antigravity runtime behavior:** Issues caused solely by upstream host behavior—such as surfaces that do not dispatch lifecycle hooks or that omit plugin bundles (see [SPEC.md](SPEC.md#native-swarm-workers) for native `/swarm` workers)—belong with Antigravity upstream (see [SUPPORT.md](SUPPORT.md#4-upstream-antigravity-boundaries)).
+- **Plugin-defect exception (in scope):** A report touching one of those boundaries remains in scope only when triggered by a defect in this plugin's manifest, hook matchers, guard script, or documented standalone hook commands.
 
 ## Response, Coordinated Disclosure & Safe Harbor
 

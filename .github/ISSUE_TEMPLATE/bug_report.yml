@@ -55,7 +55,7 @@ body:
     attributes:
       label: Antigravity version & surface
       description: Output of `agy --version` and which surface you used (CLI, App, IDE, subagent, or /swarm).
-      placeholder: agy 1.5.20 (CLI)
+      placeholder: agy X.Y.Z (CLI)
     validations:
       required: true
 
