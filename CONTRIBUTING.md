@@ -45,7 +45,7 @@ AI coding tools and agents are welcome when used responsibly, subject to strict 
 Preserve the project intent, boundaries, and Radical Simplicity invariant in [INTENT.md](INTENT.md) and every architectural, runtime, packaging, filesystem, and parser invariant in [SPEC.md](SPEC.md#runtime--packaging-invariants) and [SPEC.md](SPEC.md#security--parser-invariants) (enforced by `tests/test_hooks_contract.py` and `tests/test_model_guard.py`). In addition, follow these contributor and release-process rules:
 
 - **Lockstep version parity:** Keep `"version"` identical in `plugin.json`, `pyproject.toml`, and `README.md`'s static release badge, bumping all three together only in the dedicated release-prep PR right before tagging (never pre-bumping in ordinary feature or fix PRs).
-- **Portable-path and secret hygiene:** Keep all tracked files free of hardcoded user home directory paths, private identifiers, and secrets (enforced by `tests/test_hooks_contract.py`).
+- **Portable-path and secret hygiene:** Keep all tracked files free of hardcoded user home directory paths (enforced for local macOS and Linux home-directory prefixes by `tests/test_hooks_contract.py`), private identifiers, and secrets.
 - **Host isolation during development:** Never edit `~/.gemini/config/plugins/single-agy-model/` directly as a substitute for repository work, and never read or mutate `~/.config/single-agy-model/config.json` in tests or repo scripts; use disposable temporary directories and `XDG_CONFIG_HOME`.
 
 ## Local Verification
