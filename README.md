@@ -48,7 +48,7 @@ EOF
 ## Learn More & License
 
 - Project intent, strict enforcement tradeoffs, Trusted Computing Base boundaries, and Radical Simplicity: [INTENT.md](INTENT.md)
-- Full technical specification, hook protocol, security and parser invariants, schema rules, management commands, and native `/swarm` worker setup: [SPEC.md](SPEC.md)
+- Full technical specification, hook protocol, runtime, packaging, security, and parser invariants, schema rules, management commands, and native `/swarm` worker setup: [SPEC.md](SPEC.md)
 - Contributing, repository layout, local verification, releases, and documentation ownership: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Support & troubleshooting: [SUPPORT.md](SUPPORT.md) · Release history: [CHANGELOG.md](CHANGELOG.md)
 - Security, governance & conduct: [SECURITY.md](SECURITY.md) · [GOVERNANCE.md](GOVERNANCE.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
