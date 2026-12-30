@@ -99,13 +99,12 @@ PY39_STDLIB_MODULES = frozenset(
 )
 
 FORBIDDEN_RUNTIME_DEFAULTS = (
-    "gemini-4-neon",
-    "gemini-4-carbon",
-    "gemini-3.8-flash",
-    "claude-opus",
-    "claude-sonnet",
-    "gpt-oss",
+    "gemini-",
     "xhigh",
+)
+FORBIDDEN_RUNTIME_EFFORT_SLUG_RE = re.compile(
+    r"\b[a-z][a-z0-9._-]*-(?:xhigh|high|medium|low)\b",
+    re.ASCII,
 )
 
 REPO_ONLY_COMMUNITY_DOCS = frozenset(
@@ -324,7 +323,7 @@ def test_hooks_pre_invocation_command_live_sh(tmp_path: Path) -> None:
 
     blocked = _run_sh(
         pre_inv_cmd,
-        b'{"hookEventName":"PreInvocation","modelName":"claude-opus-5-5-low"}',
+        b'{"hookEventName":"PreInvocation","modelName":"disallowed-model-a-low"}',
         cwd=REPO_ROOT,
         env=env,
     )
@@ -664,11 +663,11 @@ def test_hooks_shell_fail_closed_when_python_unavailable(tmp_path: Path) -> None
 
 def test_hooks_reject_cwd_config_bypass_and_no_cwd_creation_on_bad_home(tmp_path: Path) -> None:
     """Empty or relative HOME cannot smuggle CWD config or bootstrap .config/ in CWD."""
-    # Case 1: planted malicious CWD config allowing claude-opus-5-5-low
+    # Case 1: planted malicious CWD config allowing disallowed-model-a-low
     planted_root = tmp_path / "planted"
     planted_cfg = planted_root / ".config" / "single-agy-model" / "config.json"
     planted_cfg.parent.mkdir(parents=True)
-    planted_cfg.write_text('{"model": "claude-opus-5-5", "effort": "low"}\n', encoding="utf-8")
+    planted_cfg.write_text('{"model": "disallowed-model-a", "effort": "low"}\n', encoding="utf-8")
     scripts_dir = planted_root / "scripts"
     scripts_dir.mkdir()
     (scripts_dir / "model_guard.py").symlink_to(GUARD_SCRIPT_PATH)
@@ -677,7 +676,7 @@ def test_hooks_reject_cwd_config_bypass_and_no_cwd_creation_on_bad_home(tmp_path
     for bad_home in ("", ".", "relative"):
         res = _run_sh(
             pre_inv_cmd,
-            b'{"hookEventName":"PreInvocation","modelName":"claude-opus-5-5-low"}',
+            b'{"hookEventName":"PreInvocation","modelName":"disallowed-model-a-low"}',
             cwd=planted_root,
             env={"PATH": "/usr/bin:/bin", "HOME": bad_home},
         )
@@ -1157,15 +1156,25 @@ def test_guard_script_executable_and_stdlib_only() -> None:
 
 def test_zero_hardcoded_model_defaults_in_runtime_files() -> None:
     """Runtime files hardcode no model/effort strings; default_config.json is the SSOT seed."""
-    for path in (GUARD_SCRIPT_PATH, HOOKS_JSON_PATH, PLUGIN_JSON_PATH, RULES_AGENTS_PATH):
-        lowered = path.read_text(encoding="utf-8").lower()
-        for forbidden in FORBIDDEN_RUNTIME_DEFAULTS:
-            assert forbidden not in lowered, f"Hardcoded default '{forbidden}' found in {path}"
-
     assert DEFAULT_CONFIG_PATH.is_file()
     assert not DEFAULT_CONFIG_PATH.is_symlink()
     seed_bytes = guard.read_config_bytes(DEFAULT_CONFIG_PATH)
     parsed_seed = guard.parse_config_bytes(seed_bytes, DEFAULT_CONFIG_PATH)
+
+    seed_tokens = [
+        tok.lower()
+        for tok in (parsed_seed.model, parsed_seed.effort, parsed_seed.allowed_slug)
+        if tok is not None
+    ]
+    forbidden_tokens = tuple(dict.fromkeys((*FORBIDDEN_RUNTIME_DEFAULTS, *seed_tokens)))
+
+    for path in (GUARD_SCRIPT_PATH, HOOKS_JSON_PATH, PLUGIN_JSON_PATH, RULES_AGENTS_PATH):
+        lowered = path.read_text(encoding="utf-8").lower()
+        for forbidden in forbidden_tokens:
+            assert forbidden not in lowered, f"Hardcoded default '{forbidden}' found in {path}"
+        effort_slugs = FORBIDDEN_RUNTIME_EFFORT_SLUG_RE.findall(lowered)
+        assert not effort_slugs, f"Hardcoded model-effort slug(s) {effort_slugs!r} found in {path}"
+
     assert parsed_seed.model == "gemini-4-neon"
     assert parsed_seed.effort == "xhigh"
     assert parsed_seed.allowed_slug == "gemini-4-neon-xhigh"
